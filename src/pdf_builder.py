@@ -1,0 +1,156 @@
+import io
+import os
+from pathlib import Path
+import tempfile
+
+import img2pdf
+from PIL import Image
+
+
+def _write_atomic(dest_path: Path, pdf_bytes: bytes) -> None:
+    tmp_path = dest_path.with_name(f".{dest_path.name}.tmp")
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(pdf_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _png_to_rgb_bytes(png_path: Path) -> bytes:
+    with Image.open(png_path) as img:
+        rgb = img.convert("RGB")
+        buf = io.BytesIO()
+        rgb.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+def _has_alpha(png_path: Path) -> bool:
+    with Image.open(png_path) as img:
+        return img.mode in ("RGBA", "LA", "PA") or (
+            img.mode == "P" and "transparency" in img.info
+        )
+
+
+def ensure_no_pdf_collision(
+    target_dir: str | os.PathLike[str],
+    base_name: str,
+    merged_path: str | os.PathLike[str] | None = None,
+) -> None:
+    target = Path(target_dir)
+    if target.exists():
+        prefix = f"{base_name}_"
+        for entry in target.iterdir():
+            if (
+                entry.is_file()
+                and entry.name.startswith(prefix)
+                and entry.name.lower().endswith(".pdf")
+            ):
+                raise FileExistsError(
+                    f"PDF collision detected: '{entry.name}' already exists in '{target}'."
+                )
+    if merged_path is not None:
+        mp = Path(merged_path)
+        if mp.exists():
+            raise FileExistsError(
+                f"Merged PDF collision detected: '{mp}' already exists."
+            )
+
+
+def build_sequential_pdfs(
+    frame_files: list[str | os.PathLike[str]],
+    pages_dir: str | os.PathLike[str],
+    base_name: str,
+) -> list[str]:
+    out_dir = Path(pages_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ensure_no_pdf_collision(out_dir, base_name)
+
+    page_pdfs: list[str] = []
+    for idx, frame in enumerate(frame_files, start=1):
+        png_path = Path(frame)
+        dest_path = out_dir / f"{base_name}_{idx:03d}.pdf"
+        try:
+            pdf_bytes = img2pdf.convert(str(png_path))
+        except img2pdf.AlphaChannelError:
+            pdf_bytes = img2pdf.convert(_png_to_rgb_bytes(png_path))
+        _write_atomic(dest_path, pdf_bytes)
+        page_pdfs.append(str(dest_path))
+
+    return page_pdfs
+
+
+def build_merged_pdf(
+    frame_files: list[str | os.PathLike[str]],
+    merged_path: str | os.PathLike[str],
+    reverse_chronological: bool = True,
+    fit_a4: bool = True,
+) -> str:
+    dest_path = Path(merged_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if dest_path.exists():
+        raise FileExistsError(f"Merged PDF collision detected: '{dest_path}' already exists.")
+
+    ordered = [Path(f) for f in (reversed(frame_files) if reverse_chronological else frame_files)]
+    kwargs: dict = {}
+    if fit_a4:
+        kwargs["layout_fun"] = img2pdf.get_layout_fun(
+            (img2pdf.mm_to_pt(210), img2pdf.mm_to_pt(297))
+        )
+
+    try:
+        pdf_bytes = img2pdf.convert([str(p) for p in ordered], **kwargs)
+    except img2pdf.AlphaChannelError:
+        with tempfile.TemporaryDirectory(prefix="pnp_rgb_") as tmp_dir:
+            sanitized_paths: list[str] = []
+            for idx, src_path in enumerate(ordered, start=1):
+                if _has_alpha(src_path):
+                    tmp_png = Path(tmp_dir) / f"frame_{idx:05d}.png"
+                    with Image.open(src_path) as img:
+                        img.convert("RGB").save(tmp_png, format="PNG")
+                    sanitized_paths.append(str(tmp_png))
+                else:
+                    sanitized_paths.append(str(src_path))
+            pdf_bytes = img2pdf.convert(sanitized_paths, **kwargs)
+
+    _write_atomic(dest_path, pdf_bytes)
+    return str(dest_path)
+
+
+def export_pdfs(
+    frame_files: list[str | os.PathLike[str]],
+    session_dir: str | os.PathLike[str],
+    base_name: str,
+    flat: bool = False,
+    make_merged: bool = True,
+    reverse_chronological: bool = True,
+    fit_a4: bool = True,
+) -> dict:
+    sess = Path(session_dir)
+    pages_dir = sess if flat else (sess / "pages")
+    merged_path = (sess / f"{base_name}_MERGED.pdf") if make_merged else None
+
+    ensure_no_pdf_collision(pages_dir, base_name, merged_path=merged_path)
+    page_pdfs = build_sequential_pdfs(frame_files, pages_dir, base_name)
+    merged_out: str | None = None
+    if make_merged and merged_path is not None:
+        merged_out = build_merged_pdf(
+            frame_files,
+            merged_path,
+            reverse_chronological=reverse_chronological,
+            fit_a4=fit_a4,
+        )
+
+    return {
+        "pages_dir": str(pages_dir),
+        "page_pdfs": page_pdfs,
+        "merged_pdf": merged_out,
+        "page_count": len(page_pdfs),
+    }

@@ -1,0 +1,12 @@
+.venv/
+build/
+dist/
+__pycache__/
+*.spec
+captures/
+*.log
+*.png
+*.pdf
+*manifest*.json
+*manifest*.txt
+.agents/
