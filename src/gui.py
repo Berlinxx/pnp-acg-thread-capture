@@ -27,6 +27,7 @@ def validate_gui_inputs(
     keep_png: bool = True,
     export_page_pdfs: bool = True,
     export_merged_pdf: bool = True,
+    unlimited: bool = False,
 ) -> dict:
     if not (keep_png or export_page_pdfs or export_merged_pdf):
         raise ValueError("Select at least one output format (PNG, PDF per frame, or Merged PDF).")
@@ -50,12 +51,15 @@ def validate_gui_inputs(
     if ticks == 0:
         raise ValueError("Scroll ticks cannot be zero.")
 
-    try:
-        max_frames = int(str(max_frames_str).strip())
-    except ValueError as exc:
-        raise ValueError("Max frames must be an integer.") from exc
-    if max_frames < 1:
-        raise ValueError("Max frames must be at least 1.")
+    if unlimited:
+        max_frames = 0
+    else:
+        try:
+            max_frames = int(str(max_frames_str).strip())
+        except ValueError as exc:
+            raise ValueError("Max frames must be an integer.") from exc
+        if max_frames < 1:
+            raise ValueError("Max frames must be at least 1.")
 
     return {
         "base_name": base_name,
@@ -102,6 +106,7 @@ def launch_gui() -> None:
     delay_var = tk.StringVar(value="4")
     ticks_var = tk.StringVar(value=str(config.DEFAULT_SCROLL_TICKS))
     max_frames_var = tk.StringVar(value=str(config.MAX_FRAMES))
+    unlimited_var = tk.BooleanVar(value=False)
 
     status_var = tk.StringVar(value="Idle")
     frames_var = tk.StringVar(value="0")
@@ -204,7 +209,9 @@ def launch_gui() -> None:
     ticks_entry.pack(side="left", padx=(4, 12))
     tk.Label(vals_frame, text="Max frames:", bg=BG, fg=FG).pack(side="left")
     max_entry = tk.Entry(vals_frame, textvariable=max_frames_var, width=6, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
-    max_entry.pack(side="left", padx=(4, 0))
+    max_entry.pack(side="left", padx=(4, 8))
+    unlimited_chk = tk.Checkbutton(vals_frame, text="Unlimited (Stop at End)", variable=unlimited_var, **chk_kw)
+    unlimited_chk.pack(side="left")
 
     paper_frame = tk.Frame(num_frame, bg=BG)
     paper_frame.pack(fill="x")
@@ -240,11 +247,13 @@ def launch_gui() -> None:
         if state["running"]:
             return
         ticks_entry.configure(state="normal" if _current_mode() == "fixed" else "disabled")
+        max_entry.configure(state="disabled" if unlimited_var.get() else "normal")
 
     paper_var.trace_add("write", _sync_orient_state)
     seq_pdf_var.trace_add("write", _sync_orient_state)
     merged_pdf_var.trace_add("write", _sync_orient_state)
     mode_var.trace_add("write", _sync_mode_state)
+    unlimited_var.trace_add("write", _sync_mode_state)
     ticks_entry.configure(state="disabled")
 
     fit_lbl = tk.Label(num_frame, textvariable=fit_status_var, bg=BG, fg="#22c55e", anchor="w", font=("Segoe UI", 8))
@@ -253,13 +262,14 @@ def launch_gui() -> None:
     btn_frame = tk.Frame(frame, bg=BG)
     btn_frame.grid(row=5, column=0, columnspan=3, sticky="ew", padx=8, pady=(8, 4))
 
-    input_widgets = [name_entry, out_entry, browse_btn, keep_png_chk, flat_chk, seq_chk, merged_chk, manifest_chk, dir_down_rb, dir_up_rb, delay_entry, max_entry]
+    input_widgets = [name_entry, out_entry, browse_btn, keep_png_chk, flat_chk, seq_chk, merged_chk, manifest_chk, dir_down_rb, dir_up_rb, delay_entry, unlimited_chk]
 
     def _set_inputs_enabled(enabled: bool) -> None:
         st = "normal" if enabled else "disabled"
         for w in input_widgets:
             w.configure(state=st)
         ticks_entry.configure(state=("normal" if (enabled and _current_mode() == "fixed") else "disabled"))
+        max_entry.configure(state=("normal" if (enabled and not unlimited_var.get()) else "disabled"))
         mode_combo.configure(state="readonly" if enabled else "disabled")
         any_pdf = bool(seq_pdf_var.get() or merged_pdf_var.get())
         paper_combo.configure(state="readonly" if (enabled and any_pdf) else "disabled")
@@ -459,6 +469,7 @@ def launch_gui() -> None:
                 keep_png=bool(keep_png_var.get()),
                 export_page_pdfs=bool(seq_pdf_var.get()),
                 export_merged_pdf=bool(merged_pdf_var.get()),
+                unlimited=bool(unlimited_var.get()),
             )
         except ValueError as exc:
             messagebox.showerror("Invalid Input", str(exc), parent=root)

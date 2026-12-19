@@ -86,7 +86,7 @@ def run_capture(
     retry_backoffs: tuple[float, ...] = config.RETRY_BACKOFFS,
     diff_threshold: float = config.DIFF_THRESHOLD,
     max_identical_before_stop: int = config.MAX_IDENTICAL_BEFORE_STOP,
-    max_frames: int = config.MAX_FRAMES,
+    max_frames: int | None = config.MAX_FRAMES,
     target_hwnd: int | None = None,
     window_title: str | None = None,
     capture_fn: CaptureFn | None = None,
@@ -113,6 +113,7 @@ def run_capture(
     signed_ticks = -abs(int(scroll_ticks)) if direction == "down" else abs(int(scroll_ticks))
     nudge_back, nudge_fwd = (1, -2) if direction == "down" else (-1, 2)
     end_reason = "BOTTOM_REACHED" if direction == "down" else "TOP_REACHED"
+    frame_limit: int | None = None if (max_frames is None or int(max_frames) <= 0) else int(max_frames)
     out_path = Path(out_dir).expanduser().resolve()
     if flat:
         session_dir = out_path
@@ -268,7 +269,7 @@ def run_capture(
                     pending_img: Image.Image | None = probe_img
                     pending_ticks = probe_ticks
 
-                    while len(frame_files) < max_frames:
+                    while frame_limit is None or len(frame_files) < frame_limit:
                         if _should_stop():
                             reason = "ABORTED_BY_USER"
                             break
@@ -282,7 +283,8 @@ def run_capture(
                         cp = checkpoint.pick_checkpoint(prev_safe, direction=direction)
 
                         if cp.low_texture:
-                            fb_ticks = max(1, round((safe_h * 0.75) / max(1.0, px_per_tick)))
+                            max_step = max(1, int((safe_h * 0.72) / max(1.0, px_per_tick)))
+                            fb_ticks = min(max_step, max(1, round((safe_h * 0.72) / max(1.0, px_per_tick))))
                             scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], dir_sign * fb_ticks)
                             sleep_fn(settle_sec)
                             if _should_stop():
@@ -315,14 +317,15 @@ def run_capture(
                             continue
 
                         if direction == "down":
-                            y_target_min = 0
-                            y_target_ideal = 6
-                            y_target_max = min(56, max(12, int(safe_h * 0.08)))
+                            y_target_min = 6
+                            y_target_ideal = 18
+                            y_target_max = min(68, max(24, int(safe_h * 0.10)))
                         else:
-                            y_target_max = max(0, safe_h - cp.height)
-                            y_target_ideal = max(0, safe_h - cp.height - 6)
-                            y_target_min = max(0, safe_h - cp.height - min(56, max(12, int(safe_h * 0.08))))
+                            y_target_max = max(0, safe_h - cp.height - 6)
+                            y_target_ideal = max(0, safe_h - cp.height - 18)
+                            y_target_min = max(0, safe_h - cp.height - min(68, max(24, int(safe_h * 0.10))))
 
+                        max_step_ticks = max(1, int((safe_h * 0.72) / max(1.0, px_per_tick)))
                         if pending_img is not None:
                             cand_img = pending_img
                             total_ticks = pending_ticks
@@ -330,7 +333,7 @@ def run_capture(
                             pending_ticks = 0
                         else:
                             est_dist = abs(cp.y_src - y_target_ideal)
-                            first_ticks = max(1, int((est_dist / max(1.0, px_per_tick)) * 0.85))
+                            first_ticks = min(max_step_ticks, max(1, int((est_dist / max(1.0, px_per_tick)) * 0.85)))
                             scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], dir_sign * first_ticks)
                             sleep_fn(settle_sec)
                             if _should_stop():
@@ -362,9 +365,14 @@ def run_capture(
                                     backtracks >= 1
                                     and is_undershot
                                     and abs(y_f - y_target_ideal) <= max(1.0, px_per_tick)
+                                ) or (
+                                    # Slightly above y_target_min but checkpoint still visible -> accept cleanly
+                                    not is_undershot
+                                    and y_f >= 0
+                                    and (y_f < y_target_min if direction == "down" else y_f > y_target_max)
                                 ):
                                     shift_px = abs(y_f - cp.y_src)
-                                    if total_ticks > 0 and shift_px > 0:
+                                    if total_ticks > 0 and shift_px >= 20 and match.confidence >= 0.90:
                                         obs_ppt = shift_px / total_ticks
                                         if obs_ppt > 5.0:
                                             px_per_tick = 0.7 * px_per_tick + 0.3 * obs_ppt
@@ -487,10 +495,10 @@ def run_capture(
 
                                     last_y = y_f
                                     rem_px = abs(y_f - y_target_ideal)
-                                    if rem_px <= 2.0 * max(1.0, px_per_tick):
+                                    if backtracks >= 1 or rem_px <= 2.0 * max(1.0, px_per_tick):
                                         step_ticks = 1
                                     else:
-                                        step_ticks = max(1, int(round(rem_px / max(1.0, px_per_tick))))
+                                        step_ticks = min(max_step_ticks, max(1, int(round(rem_px / max(1.0, px_per_tick)))))
                                     if not _wait_for_ready(
                                         target_hwnd,
                                         foreground_fn,
@@ -511,19 +519,20 @@ def run_capture(
                                     continue
 
                                 # Past target edge (slightly overshot with match still visible)
-                                if backtracks < 5:
-                                    bt_ticks = max(1, abs(total_ticks) // 3)
+                                if backtracks < 8:
+                                    bt_ticks = 1
                                     scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], -dir_sign * bt_ticks)
                                     total_ticks = max(0, total_ticks - bt_ticks)
                                     backtracks += 1
-                                    px_per_tick = max(10.0, px_per_tick * 0.85)
+                                    last_y = None
+                                    px_per_tick = min(200.0, px_per_tick * 1.15)
                                     sleep_fn(settle_sec)
                                     cand_img = _grab_clean()
                                     continue
 
                             # Checkpoint missing (overshot) -> Auto-Backtrack
-                            if backtracks < 5:
-                                bt_ticks = max(2, max(1, abs(total_ticks)) // 3)
+                            if backtracks < 8:
+                                bt_ticks = max(2, min(4, max(1, abs(total_ticks)) // 2))
                                 if not _wait_for_ready(
                                     target_hwnd,
                                     foreground_fn,
@@ -539,7 +548,8 @@ def run_capture(
                                 scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], -dir_sign * bt_ticks)
                                 total_ticks = max(0, total_ticks - bt_ticks)
                                 backtracks += 1
-                                px_per_tick = max(10.0, px_per_tick * 0.85)
+                                last_y = None
+                                px_per_tick = min(200.0, px_per_tick * 1.15)
                                 sleep_fn(settle_sec)
                                 cand_img = _grab_clean()
                                 continue
@@ -566,7 +576,7 @@ def run_capture(
                             break
         else:
             # Fixed-tick legacy mode
-            while len(frame_files) < max_frames:
+            while frame_limit is None or len(frame_files) < frame_limit:
                 if _should_stop():
                     reason = "ABORTED_BY_USER"
                     break

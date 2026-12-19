@@ -5,7 +5,7 @@ import unittest
 
 from PIL import Image, ImageDraw
 
-from src import capture_loop, custody, pdf_builder
+from src import capture_loop, custody, gui, pdf_builder
 
 
 def _make_canvas(width: int = 500, height: int = 2400) -> Image.Image:
@@ -120,6 +120,15 @@ class TestPhase6C(unittest.TestCase):
             res, _ = _run_sim(canvas, 0, lambda _t, _n: 0, tmp, max_frames=5)
         self.assertEqual(res["reason"], "SINGLE_PAGE_OR_NO_SCROLL")
         self.assertEqual(res["captured_count"], 1)
+
+    def test_unlimited_mode_runs_to_bottom(self) -> None:
+        canvas = _make_canvas(500, 1600)
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _ = _run_sim(canvas, 900, lambda ticks, _n: -ticks * 70, tmp, max_frames=0)
+        self.assertEqual(res["reason"], "BOTTOM_REACHED")
+        self.assertGreaterEqual(res["captured_count"], 2)
+        ok = gui.validate_gui_inputs("u_case", r"C:\PNP_Captures", "4", "8", "0", unlimited=True)
+        self.assertEqual(ok["max_frames"], 0)
 
     def test_manifest_continuity_and_verify(self) -> None:
         canvas = _make_canvas()

@@ -35,7 +35,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--ticks", type=int, default=config.DEFAULT_SCROLL_TICKS, help="Scroll notch magnitude per step.")
     parser.add_argument("--settle", type=float, default=config.DEFAULT_SETTLE_SEC, help="Settle wait after scroll.")
-    parser.add_argument("--max-frames", type=int, default=config.MAX_FRAMES, help="Maximum frames to capture.")
+    parser.add_argument("--max-frames", type=int, default=config.MAX_FRAMES, help="Maximum frames to capture (0 = unlimited).")
     parser.add_argument("--no-keep-png", action="store_true", help="Delete raw PNG frames after PDF export succeeds.")
     parser.add_argument("--no-pdf", action="store_true", help="Skip PDF generation.")
     parser.add_argument("--no-merged", action="store_true", help="Generate sequential PDFs only.")

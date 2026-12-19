@@ -290,7 +290,7 @@ def clamp_rect_to_bounds(
 def move_cursor_neutral(
     hwnd: int,
     rect: tuple[int, int, int, int],
-    settle_sec: float = 0.08,
+    settle_sec: float = 0.20,
 ) -> bool:
     fg_hwnd, _ = get_foreground_window()
     if not hwnd or fg_hwnd != hwnd or is_window_minimized(hwnd):

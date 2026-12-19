@@ -12,6 +12,11 @@ class CheckpointStrip:
     edge_energy: float
     low_texture: bool
     mask_center: bool = False
+    edge_template: Optional[Image.Image] = None
+
+    def __post_init__(self) -> None:
+        if self.edge_template is None and self.template is not None:
+            self.edge_template = to_edge_map(self.template)
 
 
 @dataclass
@@ -25,10 +30,14 @@ class MatchResult:
     strip_height: int
 
 
-def edge_energy(gray_img: Image.Image) -> float:
+def to_edge_map(gray_img: Image.Image) -> Image.Image:
     gray = gray_img if gray_img.mode == "L" else gray_img.convert("L")
-    edges = gray.filter(ImageFilter.FIND_EDGES)
-    return ImageStat.Stat(edges).mean[0] / 255.0
+    edges = gray.filter(ImageFilter.FIND_EDGES).point(lambda v: 255 if v > 64 else v * 4)
+    return edges.filter(ImageFilter.GaussianBlur(radius=2.0))
+
+
+def edge_energy(gray_img: Image.Image) -> float:
+    return ImageStat.Stat(to_edge_map(gray_img)).mean[0] / 255.0
 
 
 def _mask_strip_center(gray_crop: Image.Image, box_w_ratio: float = 0.22, fill: int = 128) -> Image.Image:
@@ -45,8 +54,8 @@ def pick_checkpoint(
     direction: str = "down",
     min_energy: float = 0.04,
     search_fraction: float = 0.22,
-    min_h: int = 56,
-    max_h: int = 84,
+    min_h: int = 60,
+    max_h: int = 92,
 ) -> CheckpointStrip:
     gray = safe_img if safe_img.mode == "L" else safe_img.convert("L")
     w, h = gray.size
@@ -102,39 +111,47 @@ def pick_checkpoint(
     )
 
 
-def _mean_abs_diff(a: Image.Image, b: Image.Image, mask_center: bool = False, box_w_ratio: float = 0.22) -> float:
+def _mean_abs_diff(
+    a: Image.Image,
+    b: Image.Image,
+    mask_center: bool = False,
+    box_w_ratio: float = 0.22,
+    norm_denom: float = 1.0,
+) -> float:
+    denom_scale = max(0.01, norm_denom)
     if not mask_center:
-        return ImageStat.Stat(ImageChops.difference(a, b)).mean[0] / 255.0
+        return (ImageStat.Stat(ImageChops.difference(a, b)).mean[0] / 255.0) / denom_scale
     w, h = a.size
     x1 = int(round(w * (0.5 - box_w_ratio * 0.5)))
     x2 = int(round(w * (0.5 + box_w_ratio * 0.5)))
     left_w = max(0, x1)
     right_w = max(0, w - x2)
-    denom = left_w + right_w
-    if denom <= 0:
-        return ImageStat.Stat(ImageChops.difference(a, b)).mean[0] / 255.0
+    area = left_w + right_w
+    if area <= 0:
+        return (ImageStat.Stat(ImageChops.difference(a, b)).mean[0] / 255.0) / denom_scale
     diff = ImageChops.difference(a, b)
     total = 0.0
     if left_w > 0:
         total += ImageStat.Stat(diff.crop((0, 0, x1, h))).mean[0] * left_w
     if right_w > 0:
         total += ImageStat.Stat(diff.crop((x2, 0, w, h))).mean[0] * right_w
-    return (total / denom) / 255.0
+    return ((total / area) / 255.0) / denom_scale
 
 
 def find_checkpoint(
     safe_img: Image.Image,
     checkpoint: CheckpointStrip,
-    max_error: float = 0.015,
-    min_margin: float = 0.015,
+    max_error: float = 0.55,
+    min_margin: float = 0.15,
     coarse_width: int = 160,
     fine_width: int = 320,
     expand_retry_img: Optional[Image.Image] = None,
 ) -> MatchResult:
     gray = safe_img if safe_img.mode == "L" else safe_img.convert("L")
-    tmpl = checkpoint.template if checkpoint.template.mode == "L" else checkpoint.template.convert("L")
-    src_w, src_h = gray.size
-    tmpl_w, tmpl_h = tmpl.size
+    edge_img = to_edge_map(gray)
+    edge_tmpl = checkpoint.edge_template if checkpoint.edge_template is not None else to_edge_map(checkpoint.template)
+    src_w, src_h = edge_img.size
+    tmpl_w, tmpl_h = edge_tmpl.size
 
     if tmpl_h > src_h or src_w <= 0 or tmpl_w <= 0:
         return MatchResult(
@@ -147,24 +164,25 @@ def find_checkpoint(
             strip_height=checkpoint.height,
         )
 
-    # Stage 1: coarse vertical scan
+    # Stage 1: coarse vertical scan on gradient-invariant normalized edge maps
     c_w = max(16, min(coarse_width, src_w))
     c_scale = c_w / src_w
     c_h = max(1, round(src_h * c_scale))
     c_th = max(1, min(c_h, round(tmpl_h * c_scale)))
 
-    c_img = gray.resize((c_w, c_h), Image.Resampling.BILINEAR)
-    c_tmpl = tmpl.resize((c_w, c_th), Image.Resampling.BILINEAR)
+    c_img = edge_img.resize((c_w, c_h), Image.Resampling.BILINEAR)
+    c_tmpl = edge_tmpl.resize((c_w, c_th), Image.Resampling.BILINEAR)
+    c_norm = max(0.01, ImageStat.Stat(c_tmpl).mean[0] / 255.0)
 
     coarse_step = 2
     coarse_scores: list[tuple[float, int]] = []
     max_cy = c_h - c_th
     mc = checkpoint.mask_center
     for cy in range(0, max_cy + 1, coarse_step):
-        err = _mean_abs_diff(c_img.crop((0, cy, c_w, cy + c_th)), c_tmpl, mask_center=mc)
+        err = _mean_abs_diff(c_img.crop((0, cy, c_w, cy + c_th)), c_tmpl, mask_center=mc, norm_denom=c_norm)
         coarse_scores.append((err, cy))
     if max_cy % coarse_step != 0:
-        err = _mean_abs_diff(c_img.crop((0, max_cy, c_w, max_cy + c_th)), c_tmpl, mask_center=mc)
+        err = _mean_abs_diff(c_img.crop((0, max_cy, c_w, max_cy + c_th)), c_tmpl, mask_center=mc, norm_denom=c_norm)
         coarse_scores.append((err, max_cy))
 
     coarse_scores.sort(key=lambda t: t[0])
@@ -183,20 +201,21 @@ def find_checkpoint(
     f_h = max(1, round(src_h * f_scale))
     f_th = max(1, min(f_h, round(tmpl_h * f_scale)))
 
-    f_img = gray.resize((f_w, f_h), Image.Resampling.BILINEAR)
-    f_tmpl = tmpl.resize((f_w, f_th), Image.Resampling.BILINEAR)
+    f_img = edge_img.resize((f_w, f_h), Image.Resampling.BILINEAR)
+    f_tmpl = edge_tmpl.resize((f_w, f_th), Image.Resampling.BILINEAR)
+    f_norm = max(0.01, ImageStat.Stat(f_tmpl).mean[0] / 255.0)
 
-    best_err = 1.0
+    best_err = 10.0
     best_fy = 0
     peak_results: list[tuple[float, int]] = []
     for c_peak in top_peaks:
         center_fy = round(c_peak * (f_h / c_h))
         lo_fy = max(0, center_fy - 12)
         hi_fy = min(f_h - f_th, center_fy + 12)
-        local_best_err = 1.0
+        local_best_err = 10.0
         local_best_fy = center_fy
         for fy in range(lo_fy, hi_fy + 1):
-            err = _mean_abs_diff(f_img.crop((0, fy, f_w, fy + f_th)), f_tmpl, mask_center=mc)
+            err = _mean_abs_diff(f_img.crop((0, fy, f_w, fy + f_th)), f_tmpl, mask_center=mc, norm_denom=f_norm)
             if err < local_best_err:
                 local_best_err = err
                 local_best_fy = fy
@@ -205,21 +224,28 @@ def find_checkpoint(
             best_err = local_best_err
             best_fy = local_best_fy
 
-    # Compute second-best error excluding positions within +/- f_th of best_fy
-    second_err = 1.0
+    # Compute second-best error strictly at fine scale (excluding +/- f_th of best_fy)
+    second_err = 10.0
     for err, fy in peak_results:
         if abs(fy - best_fy) >= f_th and err < second_err:
             second_err = err
-    for err, cy in coarse_scores:
-        fy_est = round(cy * (f_h / c_h))
-        if abs(fy_est - best_fy) >= f_th:
-            second_err = min(second_err, err)
-            break
+    if second_err >= 10.0:
+        for err, cy in coarse_scores:
+            fy_est = round(cy * (f_h / c_h))
+            if abs(fy_est - best_fy) >= f_th:
+                s_lo = max(0, fy_est - 6)
+                s_hi = min(f_h - f_th, fy_est + 6)
+                for fy in range(s_lo, s_hi + 1):
+                    if abs(fy - best_fy) >= f_th:
+                        e = _mean_abs_diff(f_img.crop((0, fy, f_w, fy + f_th)), f_tmpl, mask_center=mc, norm_denom=f_norm)
+                        if e < second_err:
+                            second_err = e
+                break
 
     margin = second_err - best_err
     found = (best_err <= max_error) and (margin >= min_margin)
     y_found = max(0, min(src_h - tmpl_h, round(best_fy / f_scale)))
-    confidence = max(0.0, min(1.0, 1.0 - best_err))
+    confidence = max(0.0, min(1.0, 1.0 - (best_err * f_norm)))
 
     res = MatchResult(
         found=found,
@@ -251,7 +277,7 @@ def find_checkpoint(
                 low_texture=checkpoint.low_texture,
                 mask_center=mc,
             )
-            return find_checkpoint(
+            exp_res = find_checkpoint(
                 gray,
                 exp_strip,
                 max_error=max_error,
@@ -260,5 +286,10 @@ def find_checkpoint(
                 fine_width=fine_width,
                 expand_retry_img=None,
             )
+            if exp_res.y_found is not None:
+                # Map expanded-strip match coordinate back to original checkpoint.y_src reference
+                mapped_y = exp_res.y_found + (checkpoint.y_src - new_y)
+                exp_res.y_found = max(0, min(src_h - tmpl_h, mapped_y))
+            return exp_res
 
     return res
