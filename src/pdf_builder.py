@@ -9,10 +9,10 @@ from PIL import Image
 from . import config
 
 
-def get_paper_layout_fun(
+def _resolve_paper_mm(
     paper_size: str = config.DEFAULT_PAPER_SIZE,
     orientation: str = config.DEFAULT_ORIENTATION,
-):
+) -> tuple[float, float] | None:
     if paper_size not in config.PAPER_SIZES_MM:
         raise ValueError(f"Unknown paper size: {paper_size!r}")
     dims = config.PAPER_SIZES_MM[paper_size]
@@ -25,7 +25,44 @@ def get_paper_layout_fun(
         w_mm, h_mm = h_mm, w_mm
     elif orientation == "portrait" and w_mm > h_mm:
         w_mm, h_mm = h_mm, w_mm
-    return img2pdf.get_layout_fun((img2pdf.mm_to_pt(w_mm), img2pdf.mm_to_pt(h_mm)))
+    return (float(w_mm), float(h_mm))
+
+
+def get_printable_aspect_ratio(
+    paper_size: str = config.DEFAULT_PAPER_SIZE,
+    orientation: str = config.DEFAULT_ORIENTATION,
+    margin_mm: float = config.DEFAULT_MARGIN_MM,
+) -> float | None:
+    dims = _resolve_paper_mm(paper_size, orientation)
+    if dims is None:
+        return None
+    w_mm, h_mm = dims
+    m = max(0.0, float(margin_mm))
+    inner_w = w_mm - 2.0 * m
+    inner_h = h_mm - 2.0 * m
+    if inner_w <= 0 or inner_h <= 0:
+        raise ValueError(f"Margin {margin_mm} mm is too large for {paper_size} {orientation}.")
+    return inner_w / inner_h
+
+
+def get_paper_layout_fun(
+    paper_size: str = config.DEFAULT_PAPER_SIZE,
+    orientation: str = config.DEFAULT_ORIENTATION,
+    margin_mm: float = config.DEFAULT_MARGIN_MM,
+):
+    dims = _resolve_paper_mm(paper_size, orientation)
+    if dims is None:
+        return None
+    w_mm, h_mm = dims
+    kwargs: dict = {}
+    m = float(margin_mm)
+    if m > 0:
+        m_pt = img2pdf.mm_to_pt(m)
+        kwargs["border"] = (m_pt, m_pt)
+    return img2pdf.get_layout_fun(
+        (img2pdf.mm_to_pt(w_mm), img2pdf.mm_to_pt(h_mm)),
+        **kwargs,
+    )
 
 
 def _write_atomic(dest_path: Path, pdf_bytes: bytes) -> None:
@@ -91,6 +128,7 @@ def build_sequential_pdfs(
     base_name: str,
     paper_size: str = config.DEFAULT_PAPER_SIZE,
     orientation: str = config.DEFAULT_ORIENTATION,
+    margin_mm: float = config.DEFAULT_MARGIN_MM,
     fit_a4: bool | None = None,
 ) -> list[str]:
     out_dir = Path(pages_dir)
@@ -98,7 +136,7 @@ def build_sequential_pdfs(
     ensure_no_pdf_collision(out_dir, base_name)
 
     kwargs: dict = {}
-    layout_fun = None if fit_a4 is False else get_paper_layout_fun(paper_size, orientation)
+    layout_fun = None if fit_a4 is False else get_paper_layout_fun(paper_size, orientation, margin_mm)
     if layout_fun is not None:
         kwargs["layout_fun"] = layout_fun
 
@@ -123,6 +161,7 @@ def build_merged_pdf(
     fit_a4: bool | None = None,
     paper_size: str = config.DEFAULT_PAPER_SIZE,
     orientation: str = config.DEFAULT_ORIENTATION,
+    margin_mm: float = config.DEFAULT_MARGIN_MM,
 ) -> str:
     dest_path = Path(merged_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -131,7 +170,7 @@ def build_merged_pdf(
 
     ordered = [Path(f) for f in (reversed(frame_files) if reverse_chronological else frame_files)]
     kwargs: dict = {}
-    layout_fun = None if fit_a4 is False else get_paper_layout_fun(paper_size, orientation)
+    layout_fun = None if fit_a4 is False else get_paper_layout_fun(paper_size, orientation, margin_mm)
     if layout_fun is not None:
         kwargs["layout_fun"] = layout_fun
 
@@ -164,6 +203,7 @@ def export_pdfs(
     fit_a4: bool | None = None,
     paper_size: str = config.DEFAULT_PAPER_SIZE,
     orientation: str = config.DEFAULT_ORIENTATION,
+    margin_mm: float = config.DEFAULT_MARGIN_MM,
 ) -> dict:
     sess = Path(session_dir)
     pages_dir = sess if flat else (sess / "pages")
@@ -176,6 +216,7 @@ def export_pdfs(
         base_name,
         paper_size=paper_size,
         orientation=orientation,
+        margin_mm=margin_mm,
         fit_a4=fit_a4,
     )
     merged_out: str | None = None
@@ -187,6 +228,7 @@ def export_pdfs(
             fit_a4=fit_a4,
             paper_size=paper_size,
             orientation=orientation,
+            margin_mm=margin_mm,
         )
 
     return {

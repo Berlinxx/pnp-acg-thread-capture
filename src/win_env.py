@@ -7,13 +7,43 @@ import shutil
 import tempfile
 import time
 
-from .config import CLOUD_PATH_MARKERS, MIN_FREE_BYTES, SCROLL_NOTCH_DELAY_SEC
+from .config import (
+    CLOUD_PATH_MARKERS,
+    MAX_FIT_LOGICAL_WIDTH,
+    MIN_FIT_LOGICAL_WIDTH,
+    MIN_FREE_BYTES,
+    SCROLL_NOTCH_DELAY_SEC,
+)
 
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 MOUSEEVENTF_WHEEL = 0x0800
 WHEEL_DELTA = 120
 VK_ESCAPE = 0x1B
 VK_F9 = 0x78
+MONITOR_DEFAULTTONEAREST = 2
+SW_RESTORE = 9
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+class _WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", wintypes.POINT),
+        ("ptMaxPosition", wintypes.POINT),
+        ("rcNormalPosition", wintypes.RECT),
+    ]
 
 _ILLEGAL_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED_NAMES = frozenset(
@@ -36,6 +66,28 @@ _user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 _user32.SetCursorPos.restype = wintypes.BOOL
 _user32.IsIconic.argtypes = [wintypes.HWND]
 _user32.IsIconic.restype = wintypes.BOOL
+_user32.IsZoomed.argtypes = [wintypes.HWND]
+_user32.IsZoomed.restype = wintypes.BOOL
+_user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.ShowWindow.restype = wintypes.BOOL
+_user32.SetWindowPos.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.UINT,
+]
+_user32.SetWindowPos.restype = wintypes.BOOL
+_user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+_user32.MonitorFromWindow.restype = wintypes.HMONITOR
+_user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+_user32.GetMonitorInfoW.restype = wintypes.BOOL
+_user32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(_WINDOWPLACEMENT)]
+_user32.GetWindowPlacement.restype = wintypes.BOOL
+_user32.SetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(_WINDOWPLACEMENT)]
+_user32.SetWindowPlacement.restype = wintypes.BOOL
 _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 _user32.GetWindowRect.restype = wintypes.BOOL
 _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
@@ -81,6 +133,114 @@ def is_window_minimized(hwnd: int) -> bool:
     if not hwnd:
         return True
     return bool(_user32.IsIconic(hwnd))
+
+
+def get_monitor_work_area(hwnd: int) -> tuple[int, int, int, int]:
+    hmon = _user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    info = _MONITORINFO()
+    info.cbSize = ctypes.sizeof(_MONITORINFO)
+    if hmon and _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+        rc = info.rcWork
+        return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+    # Primary screen fallback
+    return (0, 0, int(_user32.GetSystemMetrics(0)), int(_user32.GetSystemMetrics(1)))
+
+
+def get_window_dpi(hwnd: int) -> int:
+    try:
+        fn = getattr(_user32, "GetDpiForWindow", None)
+        if fn is not None and hwnd:
+            dpi = int(fn(wintypes.HWND(hwnd)))
+            if dpi > 0:
+                return dpi
+    except Exception:
+        pass
+    return 96
+
+
+def save_window_placement(hwnd: int) -> _WINDOWPLACEMENT | None:
+    if not hwnd:
+        return None
+    wp = _WINDOWPLACEMENT()
+    wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+    if _user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+        return wp
+    return None
+
+
+def restore_window_placement(hwnd: int, placement: _WINDOWPLACEMENT | None) -> bool:
+    if not hwnd or placement is None:
+        return False
+    return bool(_user32.SetWindowPlacement(hwnd, ctypes.byref(placement)))
+
+
+def compute_fitted_rect(
+    work_area: tuple[int, int, int, int],
+    dpi: int,
+    aspect_ratio: float,
+    min_logical_w: int = MIN_FIT_LOGICAL_WIDTH,
+    max_logical_w: int = MAX_FIT_LOGICAL_WIDTH,
+) -> tuple[int, int, int, int]:
+    wl, wt, wr, wb = (int(v) for v in work_area)
+    work_w = max(1, wr - wl)
+    work_h = max(1, wb - wt)
+    scale = max(0.5, (dpi or 96) / 96.0)
+    ar = float(aspect_ratio)
+    if ar <= 0:
+        raise ValueError("aspect_ratio must be positive.")
+
+    min_w_px = min(work_w, max(1, int(round(min_logical_w * scale))))
+    max_w_px = min(work_w, max(min_w_px, int(round(max_logical_w * scale))))
+
+    # Start from full work height, derive width from printable aspect ratio
+    target_w = int(round(work_h * ar))
+    target_w = max(min_w_px, min(max_w_px, target_w))
+    target_h = int(round(target_w / ar))
+
+    if target_h > work_h:
+        target_h = work_h
+        target_w = max(min_w_px, min(work_w, int(round(target_h * ar))))
+    if target_w > work_w:
+        target_w = work_w
+        target_h = min(work_h, max(1, int(round(target_w / ar))))
+
+    target_w = max(min_w_px, min(work_w, target_w))
+    target_h = max(1, min(work_h, target_h))
+    return (wl, wt, wl + target_w, wt + target_h)
+
+
+def fit_window_to_aspect(
+    hwnd: int,
+    aspect_ratio: float,
+    min_logical_w: int = MIN_FIT_LOGICAL_WIDTH,
+    max_logical_w: int = MAX_FIT_LOGICAL_WIDTH,
+) -> dict:
+    placement = save_window_placement(hwnd)
+    if _user32.IsZoomed(hwnd) or _user32.IsIconic(hwnd):
+        _user32.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(0.2)
+
+    work_area = get_monitor_work_area(hwnd)
+    dpi = get_window_dpi(hwnd)
+    target_rect = compute_fitted_rect(
+        work_area,
+        dpi,
+        aspect_ratio,
+        min_logical_w=min_logical_w,
+        max_logical_w=max_logical_w,
+    )
+    tl, tt, tr, tb = target_rect
+    _user32.SetWindowPos(hwnd, 0, tl, tt, tr - tl, tb - tt, SWP_NOZORDER | SWP_NOACTIVATE)
+    time.sleep(0.15)
+    actual_rect = get_window_rect(hwnd)
+    return {
+        "hwnd": int(hwnd),
+        "work_area": work_area,
+        "dpi": dpi,
+        "target_rect": target_rect,
+        "actual_rect": actual_rect,
+        "placement": placement,
+    }
 
 
 def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:

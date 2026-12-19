@@ -45,6 +45,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=config.DEFAULT_ORIENTATION,
         help="PDF page orientation (ignored when --paper-size Original).",
     )
+    parser.add_argument(
+        "--margin-mm",
+        type=float,
+        default=config.DEFAULT_MARGIN_MM,
+        help="Printable margin in mm applied to PDF pages.",
+    )
     parser.add_argument("--no-manifest", action="store_true", help="Skip SHA-256 chain-of-custody manifest.")
     return parser.parse_args(argv)
 
@@ -127,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
                 reverse_chronological=reverse_chronological,
                 paper_size=args.paper_size,
                 orientation=args.orientation,
+                margin_mm=args.margin_mm,
             )
             summary.update(pdf_summary)
         except FileExistsError as exc:
