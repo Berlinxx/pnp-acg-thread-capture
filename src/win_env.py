@@ -192,19 +192,21 @@ def compute_fitted_rect(
     min_w_px = min(work_w, max(1, int(round(min_logical_w * scale))))
     max_w_px = min(work_w, max(min_w_px, int(round(max_logical_w * scale))))
 
-    # Start from full work height, derive width from printable aspect ratio
-    target_w = int(round(work_h * ar))
+    # Start from ~92% work height, derive width from printable aspect ratio,
+    # strictly capped to [min_w_px, max_w_px] so Messenger's Chats sidebar collapses.
+    tall_h = max(1, int(round(work_h * 0.92)))
+    target_w = int(round(tall_h * ar))
     target_w = max(min_w_px, min(max_w_px, target_w))
     target_h = int(round(target_w / ar))
 
     if target_h > work_h:
         target_h = work_h
-        target_w = max(min_w_px, min(work_w, int(round(target_h * ar))))
-    if target_w > work_w:
-        target_w = work_w
+        target_w = max(min_w_px, min(max_w_px, int(round(target_h * ar))))
+    if target_w > max_w_px:
+        target_w = max_w_px
         target_h = min(work_h, max(1, int(round(target_w / ar))))
 
-    target_w = max(min_w_px, min(work_w, target_w))
+    target_w = max(min_w_px, min(max_w_px, target_w))
     target_h = max(1, min(work_h, target_h))
     return (wl, wt, wl + target_w, wt + target_h)
 

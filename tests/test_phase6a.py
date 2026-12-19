@@ -17,6 +17,7 @@ class TestPhase6A(unittest.TestCase):
             ("1366x768_96", (0, 0, 1366, 728), 96),
             ("1920x1080_96", (0, 0, 1920, 1040), 96),
             ("1920x1080_125pct", (0, 0, 1920, 1040), 120),
+            ("2560x1440_100pct", (0, 0, 2560, 1400), 96),
             ("3840x2160_4k_150pct", (0, 0, 3840, 2100), 144),
             ("secondary_monitor", (1920, 0, 3840, 1040), 96),
         )
@@ -34,9 +35,11 @@ class TestPhase6A(unittest.TestCase):
                 self.assertLessEqual(w, int(round(config.MAX_FIT_LOGICAL_WIDTH * scale)) + 1)
                 self.assertGreater(h, 0)
 
-        # Explicitly verify 4K caps at max_logical_w * scale
+        # Explicitly verify 1440p (100%) caps at 720px and 4K (150%) caps at 1080px
+        l_qhd, _, r_qhd, _ = win_env.compute_fitted_rect((0, 0, 2560, 1400), 96, ar)
+        self.assertLessEqual(r_qhd - l_qhd, 720)
         l, t, r, b = win_env.compute_fitted_rect((0, 0, 3840, 2100), 144, ar)
-        self.assertLessEqual(r - l, int(round(config.MAX_FIT_LOGICAL_WIDTH * 1.5)) + 1)
+        self.assertLessEqual(r - l, int(round(720 * 1.5)) + 1)
         # Secondary monitor docked to x=1920
         l2, t2, _, _ = win_env.compute_fitted_rect((1920, 0, 3840, 1040), 96, ar)
         self.assertEqual((l2, t2), (1920, 0))
