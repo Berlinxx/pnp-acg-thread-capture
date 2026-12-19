@@ -92,7 +92,7 @@ def _mean_abs_diff(a: Image.Image, b: Image.Image) -> float:
 def find_checkpoint(
     safe_img: Image.Image,
     checkpoint: CheckpointStrip,
-    max_error: float = 0.035,
+    max_error: float = 0.015,
     min_margin: float = 0.015,
     coarse_width: int = 160,
     fine_width: int = 320,

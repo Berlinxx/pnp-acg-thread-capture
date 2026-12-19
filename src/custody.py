@@ -66,21 +66,55 @@ def _format_manifest_txt(manifest: dict) -> str:
         f"Computer Name  : {host['computer_name']}",
         f"OS             : {host['os']}",
         f"Window Title   : {cap['window_title']}",
+        f"Capture Mode   : {cap.get('mode', 'fixed')}",
         f"Stop Reason    : {cap['reason']}",
         f"Captured Frames: {cap['captured_count']}",
         f"Skipped Dupes  : {cap['skipped_duplicates']}",
-        f"Total Files    : {manifest['file_count']}",
-        f"Total Bytes    : {manifest['total_bytes']}",
-        f"Files Digest   : {manifest['manifest_sha256']}",
-        "-" * 60,
-        f"{'SHA-256':64}  {'BYTES':>10}  {'KIND':10}  PATH",
     ]
+    cont = manifest.get("continuity")
+    if cont:
+        locked = cont["checkpoint_locked_count"]
+        transitions = max(0, cap["captured_count"] - 1)
+        avg_ov = cont["avg_overlap_pct"]
+        avg_str = f"{avg_ov:.1f}%" if avg_ov is not None else "n/a"
+        lines.append(
+            f"Continuity     : {locked}/{transitions} checkpoint-locked "
+            f"(avg overlap {avg_str}, fallbacks: {cont['fallback_count']}, "
+            f"partial tail: {cont['partial_tail_count']})"
+        )
+    lines.extend(
+        [
+            f"Total Files    : {manifest['file_count']}",
+            f"Total Bytes    : {manifest['total_bytes']}",
+            f"Files Digest   : {manifest['manifest_sha256']}",
+            "-" * 60,
+            f"{'SHA-256':64}  {'BYTES':>10}  {'KIND':10}  PATH",
+        ]
+    )
     for entry in manifest["files"]:
         lines.append(
             f"{entry['sha256']}  {entry['size_bytes']:>10}  {entry['kind']:10}  {entry['rel_path']}"
         )
     lines.append("")
     return "\n".join(lines)
+
+
+def _build_continuity(capture_summary: dict) -> dict:
+    frame_meta = capture_summary.get("frame_meta") or []
+    locked = sum(1 for m in frame_meta if m.get("tracking_mode") == "checkpoint_locked")
+    fallbacks = sum(1 for m in frame_meta if m.get("tracking_mode") == "calibrated_fallback")
+    partial_tails = sum(1 for m in frame_meta if m.get("tracking_mode") == "partial_tail")
+    overlaps = [m["overlap_pct"] for m in frame_meta if m.get("overlap_pct") is not None]
+    confs = [m["checkpoint_confidence"] for m in frame_meta if m.get("checkpoint_confidence") is not None]
+    return {
+        "mode": capture_summary.get("mode", "fixed"),
+        "checkpoint_locked_count": locked,
+        "fallback_count": fallbacks,
+        "partial_tail_count": partial_tails,
+        "avg_overlap_pct": round(sum(overlaps) / len(overlaps), 1) if overlaps else None,
+        "min_confidence": round(min(confs), 4) if confs else None,
+        "frames": frame_meta,
+    }
 
 
 def write_manifest(
@@ -90,8 +124,9 @@ def write_manifest(
     pdf_summary: dict | None = None,
     started_at_pht: str | None = None,
     ended_at_pht: str | None = None,
-    tool_version: str = "0.3.0",
+    tool_version: str = "0.6.0",
     flat: bool = False,
+    pdf_settings: dict | None = None,
 ) -> dict:
     sess = Path(session_dir).resolve()
     sess.mkdir(parents=True, exist_ok=True)
@@ -126,6 +161,7 @@ def write_manifest(
             "os": platform.platform(),
         },
         "capture": {
+            "mode": capture_summary.get("mode", "fixed"),
             "window_title": capture_summary.get("window_title", ""),
             "rect": capture_summary.get("rect", []),
             "scroll_anchor": capture_summary.get("scroll_anchor", []),
@@ -133,6 +169,8 @@ def write_manifest(
             "skipped_duplicates": capture_summary.get("skipped_duplicates", 0),
             "reason": capture_summary.get("reason", ""),
         },
+        "pdf_settings": pdf_settings,
+        "continuity": _build_continuity(capture_summary),
         "file_count": len(files),
         "total_bytes": total_bytes,
         "manifest_sha256": manifest_sha256,

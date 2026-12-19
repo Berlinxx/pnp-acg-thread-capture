@@ -35,6 +35,7 @@ class TestPhase4(unittest.TestCase):
             res = capture_loop.run_capture(
                 base_name="stopcase",
                 out_dir=tmp,
+                mode="fixed",
                 settle_sec=0.0,
                 target_hwnd=1,
                 window_title="Messenger",
@@ -80,6 +81,7 @@ class TestPhase4(unittest.TestCase):
                 result_holder["res"] = capture_loop.run_capture(
                     base_name="pausecase",
                     out_dir=tmp,
+                    mode="fixed",
                     settle_sec=0.0,
                     target_hwnd=1,
                     window_title="Messenger",

@@ -77,6 +77,7 @@ def launch_gui() -> None:
         "running": False,
         "session_dir": None,
         "manifest_json": None,
+        "fitted_info": None,
     }
 
     name_var = tk.StringVar(value="")
@@ -86,9 +87,11 @@ def launch_gui() -> None:
     seq_pdf_var = tk.BooleanVar(value=True)
     merged_pdf_var = tk.BooleanVar(value=True)
     manifest_var = tk.BooleanVar(value=True)
+    mode_var = tk.StringVar(value="Smart Checkpoint (Auto Overlap)")
     direction_var = tk.StringVar(value=config.DEFAULT_DIRECTION)
     paper_var = tk.StringVar(value=config.DEFAULT_PAPER_SIZE)
     orient_var = tk.StringVar(value=config.DEFAULT_ORIENTATION)
+    fit_status_var = tk.StringVar(value="Not fitted yet.")
     delay_var = tk.StringVar(value="4")
     ticks_var = tk.StringVar(value=str(config.DEFAULT_SCROLL_TICKS))
     max_frames_var = tk.StringVar(value=str(config.MAX_FRAMES))
@@ -153,6 +156,26 @@ def launch_gui() -> None:
 
     num_frame = tk.Frame(frame, bg=BG)
     num_frame.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
+    _MODE_LABELS = {
+        "Smart Checkpoint (Auto Overlap)": "smart",
+        "Fixed Ticks (Manual Fallback)": "fixed",
+    }
+
+    def _current_mode() -> str:
+        return _MODE_LABELS.get(mode_var.get(), "smart")
+
+    mode_frame = tk.Frame(num_frame, bg=BG)
+    mode_frame.pack(fill="x", pady=(0, 4))
+    tk.Label(mode_frame, text="Capture Mode:", bg=BG, fg=FG).pack(side="left")
+    mode_combo = ttk.Combobox(
+        mode_frame,
+        textvariable=mode_var,
+        values=tuple(_MODE_LABELS.keys()),
+        state="readonly",
+        width=30,
+    )
+    mode_combo.pack(side="left", padx=(4, 0))
+
     dir_frame = tk.Frame(num_frame, bg=BG)
     dir_frame.pack(fill="x", pady=(0, 4))
     tk.Label(dir_frame, text="Direction:", bg=BG, fg=FG).pack(side="left")
@@ -200,21 +223,34 @@ def launch_gui() -> None:
             return
         orient_combo.configure(state="disabled" if paper_var.get() == "Original" else "readonly")
 
+    def _sync_mode_state(*_args) -> None:
+        if state["running"]:
+            return
+        ticks_entry.configure(state="normal" if _current_mode() == "fixed" else "disabled")
+
     paper_var.trace_add("write", _sync_orient_state)
+    mode_var.trace_add("write", _sync_mode_state)
+    ticks_entry.configure(state="disabled")
+
+    fit_lbl = tk.Label(num_frame, textvariable=fit_status_var, bg=BG, fg="#22c55e", anchor="w", font=("Segoe UI", 8))
+    fit_lbl.pack(fill="x", pady=(4, 0))
 
     btn_frame = tk.Frame(frame, bg=BG)
     btn_frame.grid(row=5, column=0, columnspan=3, sticky="ew", padx=8, pady=(8, 4))
 
-    input_widgets = [name_entry, out_entry, browse_btn, flat_chk, seq_chk, merged_chk, manifest_chk, dir_down_rb, dir_up_rb, delay_entry, ticks_entry, max_entry]
+    input_widgets = [name_entry, out_entry, browse_btn, flat_chk, seq_chk, merged_chk, manifest_chk, dir_down_rb, dir_up_rb, delay_entry, max_entry]
 
     def _set_inputs_enabled(enabled: bool) -> None:
         st = "normal" if enabled else "disabled"
         for w in input_widgets:
             w.configure(state=st)
+        ticks_entry.configure(state=("normal" if (enabled and _current_mode() == "fixed") else "disabled"))
+        mode_combo.configure(state="readonly" if enabled else "disabled")
         paper_combo.configure(state="readonly" if enabled else "disabled")
         orient_combo.configure(
             state=("disabled" if (not enabled or paper_var.get() == "Original") else "readonly")
         )
+        fit_btn.configure(state=st)
         start_btn.configure(state=st)
         pause_btn.configure(state="disabled" if enabled else "normal")
         stop_btn.configure(state="disabled" if enabled else "normal")
@@ -298,6 +334,7 @@ def launch_gui() -> None:
                 base_name=cfg["base_name"],
                 out_dir=out_path,
                 flat=opts["flat"],
+                mode=opts["mode"],
                 direction=opts["direction"],
                 scroll_ticks=cfg["ticks"],
                 max_frames=cfg["max_frames"],
@@ -375,6 +412,16 @@ def launch_gui() -> None:
                     started_at_pht=started_at_pht,
                     ended_at_pht=ended_at_pht,
                     flat=opts["flat"],
+                    pdf_settings={
+                        "paper_size": opts["paper_size"],
+                        "orientation": opts["orientation"],
+                        "margin_mm": config.DEFAULT_MARGIN_MM,
+                        "fitted_rect": (
+                            list(state["fitted_info"]["actual_rect"])
+                            if state.get("fitted_info") and state["fitted_info"].get("actual_rect")
+                            else None
+                        ),
+                    },
                 )
 
             event_q.put(("done", summary))
@@ -418,6 +465,7 @@ def launch_gui() -> None:
             "seq_pdf": bool(seq_pdf_var.get()),
             "merged_pdf": bool(merged_pdf_var.get()),
             "manifest": bool(manifest_var.get()),
+            "mode": _current_mode(),
             "direction": direction_var.get(),
             "paper_size": paper_var.get(),
             "orientation": orient_var.get(),
@@ -454,11 +502,58 @@ def launch_gui() -> None:
         t = threading.Thread(target=_worker, args=(cfg, out_check["path"], opts), daemon=True)
         t.start()
 
-    start_btn = tk.Button(btn_frame, text="Start Capture", command=_start, bg=ACCENT, fg=FG, relief="flat", padx=12, pady=4)
+    def _fit_worker(paper_size: str, orientation: str) -> None:
+        try:
+            ar = pdf_builder.get_printable_aspect_ratio(paper_size, orientation, config.DEFAULT_MARGIN_MM)
+            if ar is None:
+                event_q.put(("fit_done", {"error": "Cannot fit window when Paper Size is 'Original'."}))
+                return
+            for sec in range(3, 0, -1):
+                event_q.put(
+                    (
+                        "progress",
+                        {
+                            "status": f"Fit in {sec}s",
+                            "captured_count": 0,
+                            "skipped_duplicates": 0,
+                            "message": "Click the Messenger browser window to fit it.",
+                        },
+                    )
+                )
+                time.sleep(1.0)
+            hwnd, _ = win_env.get_foreground_window()
+            if not hwnd:
+                event_q.put(("fit_done", {"error": "No active foreground window detected."}))
+                return
+            info = win_env.fit_window_to_aspect(hwnd, ar)
+            info["paper_size"] = paper_size
+            info["orientation"] = orientation
+            event_q.put(("fit_done", {"info": info}))
+        except Exception as exc:
+            event_q.put(("fit_done", {"error": str(exc)}))
+
+    def _fit_window() -> None:
+        if state["running"]:
+            return
+        fit_btn.configure(state="disabled")
+        start_btn.configure(state="disabled")
+        threading.Thread(target=_fit_worker, args=(paper_var.get(), orient_var.get()), daemon=True).start()
+
+    def _restore_window() -> None:
+        info = state.get("fitted_info")
+        if not info:
+            return
+        win_env.restore_window_placement(info["hwnd"], info.get("placement"))
+        restore_btn.configure(state="disabled")
+        fit_status_var.set("Window restored.")
+
+    fit_btn = tk.Button(btn_frame, text="1. Fit Browser Window", command=_fit_window, bg="#0f766e", fg=FG, relief="flat", padx=10, pady=4)
+    fit_btn.pack(side="left", padx=(0, 6))
+    start_btn = tk.Button(btn_frame, text="2. Start Capture", command=_start, bg=ACCENT, fg=FG, relief="flat", padx=10, pady=4)
     start_btn.pack(side="left", padx=(0, 6))
-    pause_btn = tk.Button(btn_frame, text="Pause", command=_toggle_pause, bg=WARN, fg=FG, relief="flat", padx=10, pady=4, state="disabled")
+    pause_btn = tk.Button(btn_frame, text="Pause", command=_toggle_pause, bg=WARN, fg=FG, relief="flat", padx=8, pady=4, state="disabled")
     pause_btn.pack(side="left", padx=(0, 6))
-    stop_btn = tk.Button(btn_frame, text="Stop [ESC / F9]", command=_stop, bg=DANGER, fg=FG, relief="flat", padx=10, pady=4, state="disabled")
+    stop_btn = tk.Button(btn_frame, text="Stop [ESC / F9]", command=_stop, bg=DANGER, fg=FG, relief="flat", padx=8, pady=4, state="disabled")
     stop_btn.pack(side="left")
 
     sep = ttk.Separator(frame, orient="horizontal")
@@ -481,7 +576,9 @@ def launch_gui() -> None:
     open_btn = tk.Button(post_frame, text="Open Output Folder", command=_open_folder, bg=ENTRY_BG, fg=FG, relief="flat", padx=10, pady=3, state="disabled")
     open_btn.pack(side="left", padx=(0, 6))
     verify_btn = tk.Button(post_frame, text="Verify Manifest", command=_verify, bg=ENTRY_BG, fg=FG, relief="flat", padx=10, pady=3, state="disabled")
-    verify_btn.pack(side="left")
+    verify_btn.pack(side="left", padx=(0, 6))
+    restore_btn = tk.Button(post_frame, text="Restore Window", command=_restore_window, bg=ENTRY_BG, fg=FG, relief="flat", padx=10, pady=3, state="disabled")
+    restore_btn.pack(side="left")
 
     def _drain_queue() -> None:
         while True:
@@ -493,6 +590,21 @@ def launch_gui() -> None:
                 root.iconify()
                 root.update_idletasks()
                 minimized_event.set()
+            elif kind == "fit_done":
+                fit_btn.configure(state="normal")
+                start_btn.configure(state="normal")
+                if payload.get("error"):
+                    status_var.set("Fit failed")
+                    msg_var.set(payload["error"])
+                else:
+                    info = payload["info"]
+                    state["fitted_info"] = info
+                    ar = info.get("actual_rect") or info["target_rect"]
+                    w, h = ar[2] - ar[0], ar[3] - ar[1]
+                    fit_status_var.set(f"Fitted: {w}x{h} ({info['paper_size']} {info['orientation']})")
+                    status_var.set("Fitted")
+                    msg_var.set("Check browser text size & start position, then click 2. Start Capture.")
+                    restore_btn.configure(state="normal")
             elif kind == "progress":
                 status_var.set(str(payload.get("status", "")).capitalize())
                 frames_var.set(str(payload.get("captured_count", 0)))

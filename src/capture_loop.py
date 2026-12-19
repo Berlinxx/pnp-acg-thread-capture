@@ -7,7 +7,7 @@ from typing import Callable
 import mss
 from PIL import Image
 
-from . import config, dedup, win_env
+from . import checkpoint, config, dedup, viewport, win_env
 
 CaptureFn = Callable[[tuple[int, int, int, int]], Image.Image]
 ScrollFn = Callable[[int, int, int, int], bool]
@@ -79,6 +79,7 @@ def run_capture(
     out_dir: str | Path,
     *,
     flat: bool = False,
+    mode: str = "smart",
     direction: str = config.DEFAULT_DIRECTION,
     scroll_ticks: int = config.DEFAULT_SCROLL_TICKS,
     settle_sec: float = config.DEFAULT_SETTLE_SEC,
@@ -101,8 +102,11 @@ def run_capture(
     stop_event: threading.Event | None = None,
     pause_event: threading.Event | None = None,
     on_progress: ProgressFn | None = None,
+    on_frame_saved: Callable[[str, dict], None] | None = None,
 ) -> dict:
     clean_name = win_env.sanitize_base_name(base_name)
+    if mode not in ("smart", "fixed"):
+        raise ValueError(f"Invalid capture mode: {mode!r} (expected 'smart' or 'fixed').")
     if direction not in ("down", "up"):
         raise ValueError(f"Invalid scroll direction: {direction!r} (expected 'down' or 'up').")
     signed_ticks = -abs(int(scroll_ticks)) if direction == "down" else abs(int(scroll_ticks))
@@ -176,61 +180,381 @@ def run_capture(
                     }
                 )
 
-        def _save_frame(img: Image.Image) -> str:
+        def _save_frame(img: Image.Image, meta: dict | None = None) -> str:
             idx = len(frame_files) + 1
             path = raw_dir / f"{clean_name}_{idx:03d}.png"
             img.save(path, format="PNG")
             frame_files.append(str(path))
+            if meta is not None:
+                meta["frame_idx"] = idx
+                frame_meta.append(meta)
+            if on_frame_saved is not None:
+                on_frame_saved(str(path), meta or {"frame_idx": idx})
             _emit("running", f"Captured frame {idx}.")
             return str(path)
+
+        frame_meta: list[dict] = []
+        chat_rect: tuple[int, int, int, int] | None = None
+        safe_rect: tuple[int, int, int, int] | None = None
+        px_per_tick: float | None = None
 
         # Save Frame 1 BEFORE first scroll
         first_img = capture_fn(rect)
         prev_thumb = dedup.make_thumb(first_img)
-        _save_frame(first_img)
+        _save_frame(
+            first_img,
+            {
+                "tracking_mode": "anchor_start" if mode == "smart" else "fixed",
+                "checkpoint_confidence": 1.0 if mode == "smart" else None,
+                "overlap_px": None,
+                "overlap_pct": None,
+                "scroll_corrections": 0,
+                "backtracks": 0,
+            },
+        )
 
-        while len(frame_files) < max_frames:
-            if _should_stop():
-                reason = "ABORTED_BY_USER"
-                break
+        if mode == "smart":
+            dir_sign = -1 if direction == "down" else 1
+            probe_ticks = 2
+            px_per_tick = 80.0
+            probe_img: Image.Image | None = None
 
             if not _wait_for_ready(
-                target_hwnd,
-                foreground_fn,
-                is_minimized_fn,
-                _should_stop,
-                pause_event,
-                sleep_fn,
-                _emit,
+                target_hwnd, foreground_fn, is_minimized_fn, _should_stop, pause_event, sleep_fn, _emit
             ):
                 reason = "ABORTED_BY_USER"
-                break
+            else:
+                # Primary 2-tick probe in requested direction
+                scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], dir_sign * probe_ticks)
+                sleep_fn(settle_sec)
+                probe_img = capture_fn(rect)
+                chat_rect = viewport.detect_chat_viewport(first_img, probe_img)
 
-            scrolled = scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], signed_ticks)
-            if not scrolled:
-                continue
+                if chat_rect is None and not _should_stop():
+                    # Opposite 2-tick probe fallback
+                    scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], -dir_sign * probe_ticks)
+                    sleep_fn(settle_sec)
+                    probe_img_alt = capture_fn(rect)
+                    chat_rect = viewport.detect_chat_viewport(probe_img, probe_img_alt)
+                    if chat_rect is not None:
+                        probe_img = probe_img_alt
 
-            sleep_fn(settle_sec)
-            if _should_stop():
-                reason = "ABORTED_BY_USER"
-                break
+                if chat_rect is None:
+                    reason = "SINGLE_PAGE_OR_NO_SCROLL"
+                else:
+                    safe_rect = viewport.compute_safe_rect(chat_rect)
+                    gx, gy = viewport.compute_gutter_anchor(chat_rect)
+                    scroll_anchor = (rect[0] + gx, rect[1] + gy)
 
-            candidate = capture_fn(rect)
-            cand_thumb = dedup.make_thumb(candidate)
+                    first_safe = first_img.crop(safe_rect)
+                    probe_safe = probe_img.crop(safe_rect)
+                    est = viewport.estimate_px_per_tick(
+                        first_safe, probe_safe, probe_ticks=probe_ticks, direction=direction
+                    )
+                    if est is not None and est > 5.0:
+                        px_per_tick = est
 
-            if not dedup.is_duplicate(prev_thumb, cand_thumb, threshold=diff_threshold):
-                identical_streak = 0
-                prev_thumb = cand_thumb
-                _save_frame(candidate)
-                continue
+                    safe_h = safe_rect[3] - safe_rect[1]
+                    prev_img = first_img
+                    pending_img: Image.Image | None = probe_img
+                    pending_ticks = probe_ticks
 
-            # Duplicate detected -> retry with backoff & micro-nudge
-            accepted = False
-            aborted = False
-            for attempt_idx, backoff in enumerate(retry_backoffs):
+                    while len(frame_files) < max_frames:
+                        if _should_stop():
+                            reason = "ABORTED_BY_USER"
+                            break
+                        if not _wait_for_ready(
+                            target_hwnd, foreground_fn, is_minimized_fn, _should_stop, pause_event, sleep_fn, _emit
+                        ):
+                            reason = "ABORTED_BY_USER"
+                            break
+
+                        prev_safe = prev_img.crop(safe_rect)
+                        cp = checkpoint.pick_checkpoint(prev_safe, direction=direction)
+
+                        if cp.low_texture:
+                            fb_ticks = max(1, round((safe_h * 0.75) / max(1.0, px_per_tick)))
+                            scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], dir_sign * fb_ticks)
+                            sleep_fn(settle_sec)
+                            if _should_stop():
+                                reason = "ABORTED_BY_USER"
+                                break
+                            cand_img = capture_fn(rect)
+                            cand_thumb = dedup.make_thumb(cand_img)
+                            if dedup.is_duplicate(prev_thumb, cand_thumb, threshold=diff_threshold):
+                                skipped_duplicates += 1
+                                identical_streak += 1
+                                if identical_streak >= max_identical_before_stop:
+                                    reason = end_reason
+                                    break
+                                continue
+                            identical_streak = 0
+                            prev_thumb = cand_thumb
+                            prev_img = cand_img
+                            pending_img = None
+                            _save_frame(
+                                cand_img,
+                                {
+                                    "tracking_mode": "calibrated_fallback",
+                                    "checkpoint_confidence": 0.0,
+                                    "overlap_px": None,
+                                    "overlap_pct": None,
+                                    "scroll_corrections": 0,
+                                    "backtracks": 0,
+                                },
+                            )
+                            continue
+
+                        if direction == "down":
+                            y_target_min = 0
+                            y_target_ideal = int(safe_h * 0.06)
+                            y_target_max = int(safe_h * 0.24)
+                        else:
+                            y_target_max = max(0, safe_h - cp.height)
+                            y_target_ideal = max(0, int(safe_h * 0.94) - cp.height)
+                            y_target_min = max(0, int(safe_h * 0.76) - cp.height)
+
+                        if pending_img is not None:
+                            cand_img = pending_img
+                            total_ticks = pending_ticks
+                            pending_img = None
+                            pending_ticks = 0
+                        else:
+                            est_dist = abs(cp.y_src - y_target_ideal)
+                            first_ticks = max(1, int((est_dist / max(1.0, px_per_tick)) * 0.85))
+                            scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], dir_sign * first_ticks)
+                            sleep_fn(settle_sec)
+                            if _should_stop():
+                                reason = "ABORTED_BY_USER"
+                                break
+                            cand_img = capture_fn(rect)
+                            total_ticks = first_ticks
+
+                        corrections = 0
+                        backtracks = 0
+                        last_y: int | None = None
+                        done_session = False
+
+                        while True:
+                            if _should_stop():
+                                reason = "ABORTED_BY_USER"
+                                done_session = True
+                                break
+
+                            cand_safe = cand_img.crop(safe_rect)
+                            match = checkpoint.find_checkpoint(cand_safe, cp, expand_retry_img=prev_safe)
+
+                            if match.found and match.y_found is not None:
+                                y_f = match.y_found
+                                in_band = y_target_min <= y_f <= y_target_max
+                                is_undershot = (y_f > y_target_max) if direction == "down" else (y_f < y_target_min)
+
+                                if in_band:
+                                    shift_px = abs(y_f - cp.y_src)
+                                    if total_ticks > 0 and shift_px > 0:
+                                        obs_ppt = shift_px / total_ticks
+                                        if obs_ppt > 5.0:
+                                            px_per_tick = 0.7 * px_per_tick + 0.3 * obs_ppt
+                                    overlap_px = max(
+                                        0,
+                                        (y_f + cp.height) if direction == "down" else (safe_h - y_f),
+                                    )
+                                    overlap_pct = round(100.0 * overlap_px / max(1, safe_h), 1)
+                                    identical_streak = 0
+                                    prev_thumb = dedup.make_thumb(cand_img)
+                                    prev_img = cand_img
+                                    _save_frame(
+                                        cand_img,
+                                        {
+                                            "tracking_mode": "checkpoint_locked",
+                                            "checkpoint_confidence": round(match.confidence, 4),
+                                            "overlap_px": overlap_px,
+                                            "overlap_pct": overlap_pct,
+                                            "scroll_corrections": corrections,
+                                            "backtracks": backtracks,
+                                        },
+                                    )
+                                    break
+
+                                if is_undershot:
+                                    stuck = last_y is not None and abs(y_f - last_y) < 5
+                                    if stuck:
+                                        # Retry backoffs + direction-aware micro-nudge
+                                        recovered = False
+                                        for attempt_idx, backoff in enumerate(retry_backoffs):
+                                            if _should_stop():
+                                                reason = "ABORTED_BY_USER"
+                                                done_session = True
+                                                break
+                                            if not _wait_for_ready(
+                                                target_hwnd,
+                                                foreground_fn,
+                                                is_minimized_fn,
+                                                _should_stop,
+                                                pause_event,
+                                                sleep_fn,
+                                                _emit,
+                                            ):
+                                                reason = "ABORTED_BY_USER"
+                                                done_session = True
+                                                break
+                                            if attempt_idx >= 1:
+                                                scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], nudge_back)
+                                                sleep_fn(0.25)
+                                                scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], nudge_fwd)
+                                            else:
+                                                scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], dir_sign * 2)
+                                            sleep_fn(backoff)
+                                            if _should_stop():
+                                                reason = "ABORTED_BY_USER"
+                                                done_session = True
+                                                break
+                                            retry_img = capture_fn(rect)
+                                            retry_match = checkpoint.find_checkpoint(
+                                                retry_img.crop(safe_rect), cp, expand_retry_img=prev_safe
+                                            )
+                                            if (
+                                                retry_match.found
+                                                and retry_match.y_found is not None
+                                                and abs(retry_match.y_found - y_f) >= 5
+                                            ):
+                                                cand_img = retry_img
+                                                last_y = y_f
+                                                recovered = True
+                                                break
+                                        if done_session:
+                                            break
+                                        if recovered:
+                                            continue
+                                        # Partial Tail-Frame Rule
+                                        total_shift = abs(y_f - cp.y_src)
+                                        if total_shift >= 25:
+                                            overlap_px = max(
+                                                0,
+                                                (y_f + cp.height) if direction == "down" else (safe_h - y_f),
+                                            )
+                                            overlap_pct = round(100.0 * overlap_px / max(1, safe_h), 1)
+                                            _save_frame(
+                                                cand_img,
+                                                {
+                                                    "tracking_mode": "partial_tail",
+                                                    "checkpoint_confidence": round(match.confidence, 4),
+                                                    "overlap_px": overlap_px,
+                                                    "overlap_pct": overlap_pct,
+                                                    "scroll_corrections": corrections,
+                                                    "backtracks": backtracks,
+                                                },
+                                            )
+                                        reason = end_reason
+                                        done_session = True
+                                        break
+
+                                    if corrections >= 6:
+                                        total_shift = abs(y_f - cp.y_src)
+                                        if total_shift >= 5:
+                                            overlap_px = max(
+                                                0,
+                                                (y_f + cp.height) if direction == "down" else (safe_h - y_f),
+                                            )
+                                            overlap_pct = round(100.0 * overlap_px / max(1, safe_h), 1)
+                                            prev_thumb = dedup.make_thumb(cand_img)
+                                            prev_img = cand_img
+                                            _save_frame(
+                                                cand_img,
+                                                {
+                                                    "tracking_mode": "calibrated_fallback",
+                                                    "checkpoint_confidence": round(match.confidence, 4),
+                                                    "overlap_px": overlap_px,
+                                                    "overlap_pct": overlap_pct,
+                                                    "scroll_corrections": corrections,
+                                                    "backtracks": backtracks,
+                                                },
+                                            )
+                                        break
+
+                                    last_y = y_f
+                                    rem_px = abs(y_f - y_target_ideal)
+                                    step_ticks = max(1, int(round(rem_px / max(1.0, px_per_tick))))
+                                    if not _wait_for_ready(
+                                        target_hwnd,
+                                        foreground_fn,
+                                        is_minimized_fn,
+                                        _should_stop,
+                                        pause_event,
+                                        sleep_fn,
+                                        _emit,
+                                    ):
+                                        reason = "ABORTED_BY_USER"
+                                        done_session = True
+                                        break
+                                    scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], dir_sign * step_ticks)
+                                    total_ticks += step_ticks
+                                    corrections += 1
+                                    sleep_fn(settle_sec)
+                                    cand_img = capture_fn(rect)
+                                    continue
+
+                                # Past target edge (slightly overshot with match still visible)
+                                if backtracks < 5:
+                                    bt_ticks = max(1, abs(total_ticks) // 3)
+                                    scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], -dir_sign * bt_ticks)
+                                    total_ticks = max(0, total_ticks - bt_ticks)
+                                    backtracks += 1
+                                    px_per_tick = max(10.0, px_per_tick * 0.85)
+                                    sleep_fn(settle_sec)
+                                    cand_img = capture_fn(rect)
+                                    continue
+
+                            # Checkpoint missing (overshot) -> Auto-Backtrack
+                            if backtracks < 5:
+                                bt_ticks = max(2, max(1, abs(total_ticks)) // 3)
+                                if not _wait_for_ready(
+                                    target_hwnd,
+                                    foreground_fn,
+                                    is_minimized_fn,
+                                    _should_stop,
+                                    pause_event,
+                                    sleep_fn,
+                                    _emit,
+                                ):
+                                    reason = "ABORTED_BY_USER"
+                                    done_session = True
+                                    break
+                                scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], -dir_sign * bt_ticks)
+                                total_ticks = max(0, total_ticks - bt_ticks)
+                                backtracks += 1
+                                px_per_tick = max(10.0, px_per_tick * 0.85)
+                                sleep_fn(settle_sec)
+                                cand_img = capture_fn(rect)
+                                continue
+
+                            # Backtracks exhausted -> fallback save if distinct
+                            cand_thumb = dedup.make_thumb(cand_img)
+                            if not dedup.is_duplicate(prev_thumb, cand_thumb, threshold=diff_threshold):
+                                prev_thumb = cand_thumb
+                                prev_img = cand_img
+                                _save_frame(
+                                    cand_img,
+                                    {
+                                        "tracking_mode": "calibrated_fallback",
+                                        "checkpoint_confidence": round(match.confidence, 4),
+                                        "overlap_px": None,
+                                        "overlap_pct": None,
+                                        "scroll_corrections": corrections,
+                                        "backtracks": backtracks,
+                                    },
+                                )
+                            break
+
+                        if done_session:
+                            break
+        else:
+            # Fixed-tick legacy mode
+            while len(frame_files) < max_frames:
                 if _should_stop():
-                    aborted = True
+                    reason = "ABORTED_BY_USER"
                     break
+
                 if not _wait_for_ready(
                     target_hwnd,
                     foreground_fn,
@@ -240,50 +564,112 @@ def run_capture(
                     sleep_fn,
                     _emit,
                 ):
-                    aborted = True
+                    reason = "ABORTED_BY_USER"
                     break
-                if attempt_idx >= 1:
-                    scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], nudge_back)
-                    sleep_fn(0.25)
-                    scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], nudge_fwd)
-                sleep_fn(backoff)
+
+                scrolled = scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], signed_ticks)
+                if not scrolled:
+                    continue
+
+                sleep_fn(settle_sec)
                 if _should_stop():
-                    aborted = True
+                    reason = "ABORTED_BY_USER"
                     break
-                retry_img = capture_fn(rect)
-                retry_thumb = dedup.make_thumb(retry_img)
-                if not dedup.is_duplicate(prev_thumb, retry_thumb, threshold=diff_threshold):
+
+                candidate = capture_fn(rect)
+                cand_thumb = dedup.make_thumb(candidate)
+
+                if not dedup.is_duplicate(prev_thumb, cand_thumb, threshold=diff_threshold):
                     identical_streak = 0
-                    prev_thumb = retry_thumb
-                    _save_frame(retry_img)
-                    accepted = True
+                    prev_thumb = cand_thumb
+                    _save_frame(
+                        candidate,
+                        {
+                            "tracking_mode": "fixed",
+                            "checkpoint_confidence": None,
+                            "overlap_px": None,
+                            "overlap_pct": None,
+                            "scroll_corrections": 0,
+                            "backtracks": 0,
+                        },
+                    )
+                    continue
+
+                # Duplicate detected -> retry with backoff & micro-nudge
+                accepted = False
+                aborted = False
+                for attempt_idx, backoff in enumerate(retry_backoffs):
+                    if _should_stop():
+                        aborted = True
+                        break
+                    if not _wait_for_ready(
+                        target_hwnd,
+                        foreground_fn,
+                        is_minimized_fn,
+                        _should_stop,
+                        pause_event,
+                        sleep_fn,
+                        _emit,
+                    ):
+                        aborted = True
+                        break
+                    if attempt_idx >= 1:
+                        scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], nudge_back)
+                        sleep_fn(0.25)
+                        scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], nudge_fwd)
+                    sleep_fn(backoff)
+                    if _should_stop():
+                        aborted = True
+                        break
+                    retry_img = capture_fn(rect)
+                    retry_thumb = dedup.make_thumb(retry_img)
+                    if not dedup.is_duplicate(prev_thumb, retry_thumb, threshold=diff_threshold):
+                        identical_streak = 0
+                        prev_thumb = retry_thumb
+                        _save_frame(
+                            retry_img,
+                            {
+                                "tracking_mode": "fixed",
+                                "checkpoint_confidence": None,
+                                "overlap_px": None,
+                                "overlap_pct": None,
+                                "scroll_corrections": 0,
+                                "backtracks": 0,
+                            },
+                        )
+                        accepted = True
+                        break
+
+                if aborted:
+                    reason = "ABORTED_BY_USER"
                     break
 
-            if aborted:
-                reason = "ABORTED_BY_USER"
-                break
-
-            if not accepted:
-                skipped_duplicates += 1
-                identical_streak += 1
-                _emit("running", f"Duplicate frame skipped ({identical_streak}/{max_identical_before_stop}).")
-                if identical_streak >= max_identical_before_stop:
-                    reason = end_reason
-                    break
+                if not accepted:
+                    skipped_duplicates += 1
+                    identical_streak += 1
+                    _emit("running", f"Duplicate frame skipped ({identical_streak}/{max_identical_before_stop}).")
+                    if identical_streak >= max_identical_before_stop:
+                        reason = end_reason
+                        break
 
         _emit("done", f"Capture complete ({reason}).")
         return {
             "session_dir": str(session_dir),
             "raw_dir": str(raw_dir),
             "base_name": clean_name,
+            "mode": mode,
             "direction": direction,
             "window_title": window_title,
             "rect": list(rect),
+            "chat_rect": list(chat_rect) if chat_rect is not None else None,
+            "safe_rect": list(safe_rect) if safe_rect is not None else None,
             "scroll_anchor": list(scroll_anchor),
+            "px_per_tick": round(px_per_tick, 2) if px_per_tick is not None else None,
             "captured_count": len(frame_files),
             "skipped_duplicates": skipped_duplicates,
             "reason": reason,
             "frame_files": frame_files,
+            "frame_meta": frame_meta,
         }
     finally:
         if sct_ctx is not None:

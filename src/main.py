@@ -22,6 +22,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--delay", type=int, default=4, help="Countdown seconds before capture.")
     parser.add_argument(
+        "--mode",
+        choices=("smart", "fixed"),
+        default="smart",
+        help="Capture mode: 'smart' (checkpoint servo) or 'fixed' (legacy fixed ticks).",
+    )
+    parser.add_argument(
         "--direction",
         choices=("down", "up"),
         default=config.DEFAULT_DIRECTION,
@@ -108,6 +114,7 @@ def main(argv: list[str] | None = None) -> int:
             base_name=base_name,
             out_dir=out_check["path"],
             flat=args.flat,
+            mode=args.mode,
             direction=args.direction,
             scroll_ticks=args.ticks,
             settle_sec=args.settle,
@@ -154,6 +161,11 @@ def main(argv: list[str] | None = None) -> int:
                 started_at_pht=started_at_pht,
                 ended_at_pht=ended_at_pht,
                 flat=args.flat,
+                pdf_settings={
+                    "paper_size": args.paper_size,
+                    "orientation": args.orientation,
+                    "margin_mm": args.margin_mm,
+                },
             )
         except Exception as exc:
             print(f"ERROR: {exc}", file=sys.stderr)

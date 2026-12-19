@@ -103,6 +103,7 @@ class TestCaptureLoop(unittest.TestCase):
                 base_name="thread1",
                 out_dir=tmp,
                 flat=False,
+                mode="fixed",
                 direction="up",
                 retry_backoffs=(0.0, 0.0),
                 settle_sec=0.0,
@@ -139,6 +140,7 @@ class TestCaptureLoop(unittest.TestCase):
             res = capture_loop.run_capture(
                 base_name="downcase",
                 out_dir=tmp,
+                mode="fixed",
                 retry_backoffs=(0.0, 0.0),
                 settle_sec=0.0,
                 max_identical_before_stop=1,
@@ -215,6 +217,7 @@ class TestCaptureLoop(unittest.TestCase):
                 base_name="flatcase",
                 out_dir=tmp,
                 flat=True,
+                mode="fixed",
                 settle_sec=0.0,
                 target_hwnd=202,
                 window_title="Messenger",
