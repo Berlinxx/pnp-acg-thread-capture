@@ -1,0 +1,229 @@
+from dataclasses import dataclass
+from typing import Optional
+
+from PIL import Image, ImageChops, ImageFilter, ImageStat
+
+
+@dataclass
+class CheckpointStrip:
+    y_src: int
+    height: int
+    template: Image.Image
+    edge_energy: float
+    low_texture: bool
+
+
+@dataclass
+class MatchResult:
+    found: bool
+    y_found: Optional[int]
+    error: float
+    confidence: float
+    second_best_error: float
+    margin: float
+    strip_height: int
+
+
+def edge_energy(gray_img: Image.Image) -> float:
+    gray = gray_img if gray_img.mode == "L" else gray_img.convert("L")
+    edges = gray.filter(ImageFilter.FIND_EDGES)
+    return ImageStat.Stat(edges).mean[0] / 255.0
+
+
+def pick_checkpoint(
+    safe_img: Image.Image,
+    direction: str = "down",
+    min_energy: float = 0.04,
+    search_fraction: float = 0.35,
+    min_h: int = 72,
+    max_h: int = 120,
+) -> CheckpointStrip:
+    gray = safe_img if safe_img.mode == "L" else safe_img.convert("L")
+    w, h = gray.size
+    if w <= 0 or h <= 0:
+        raise ValueError("safe_img must have non-zero dimensions.")
+
+    strip_h = min(h, max(min_h, min(max_h, int(h * 0.14))))
+    step = max(8, strip_h // 6)
+    search_span = max(strip_h, int(h * search_fraction))
+
+    if direction == "down":
+        start_y = h - strip_h
+        min_y = max(0, h - search_span)
+        candidates = list(range(start_y, min_y - 1, -step))
+        if candidates and candidates[-1] != min_y:
+            candidates.append(min_y)
+        fallback_y = start_y
+    elif direction == "up":
+        max_y = max(0, min(h - strip_h, search_span - strip_h))
+        candidates = list(range(0, max_y + 1, step))
+        if candidates and candidates[-1] != max_y:
+            candidates.append(max_y)
+        fallback_y = 0
+    else:
+        raise ValueError(f"Invalid direction: {direction!r}")
+
+    for y in candidates:
+        crop = gray.crop((0, y, w, y + strip_h))
+        energy = edge_energy(crop)
+        if energy >= min_energy:
+            return CheckpointStrip(
+                y_src=y,
+                height=strip_h,
+                template=crop,
+                edge_energy=energy,
+                low_texture=False,
+            )
+
+    fallback = gray.crop((0, fallback_y, w, fallback_y + strip_h))
+    return CheckpointStrip(
+        y_src=fallback_y,
+        height=strip_h,
+        template=fallback,
+        edge_energy=edge_energy(fallback),
+        low_texture=True,
+    )
+
+
+def _mean_abs_diff(a: Image.Image, b: Image.Image) -> float:
+    return ImageStat.Stat(ImageChops.difference(a, b)).mean[0] / 255.0
+
+
+def find_checkpoint(
+    safe_img: Image.Image,
+    checkpoint: CheckpointStrip,
+    max_error: float = 0.035,
+    min_margin: float = 0.015,
+    coarse_width: int = 160,
+    fine_width: int = 320,
+    expand_retry_img: Optional[Image.Image] = None,
+) -> MatchResult:
+    gray = safe_img if safe_img.mode == "L" else safe_img.convert("L")
+    tmpl = checkpoint.template if checkpoint.template.mode == "L" else checkpoint.template.convert("L")
+    src_w, src_h = gray.size
+    tmpl_w, tmpl_h = tmpl.size
+
+    if tmpl_h > src_h or src_w <= 0 or tmpl_w <= 0:
+        return MatchResult(
+            found=False,
+            y_found=None,
+            error=1.0,
+            confidence=0.0,
+            second_best_error=1.0,
+            margin=0.0,
+            strip_height=checkpoint.height,
+        )
+
+    # Stage 1: coarse vertical scan
+    c_w = max(16, min(coarse_width, src_w))
+    c_scale = c_w / src_w
+    c_h = max(1, round(src_h * c_scale))
+    c_th = max(1, min(c_h, round(tmpl_h * c_scale)))
+
+    c_img = gray.resize((c_w, c_h), Image.Resampling.BILINEAR)
+    c_tmpl = tmpl.resize((c_w, c_th), Image.Resampling.BILINEAR)
+
+    coarse_step = 2
+    coarse_scores: list[tuple[float, int]] = []
+    max_cy = c_h - c_th
+    for cy in range(0, max_cy + 1, coarse_step):
+        err = _mean_abs_diff(c_img.crop((0, cy, c_w, cy + c_th)), c_tmpl)
+        coarse_scores.append((err, cy))
+    if max_cy % coarse_step != 0:
+        err = _mean_abs_diff(c_img.crop((0, max_cy, c_w, max_cy + c_th)), c_tmpl)
+        coarse_scores.append((err, max_cy))
+
+    coarse_scores.sort(key=lambda t: t[0])
+
+    # Keep top well-separated coarse peaks for fine-scale refinement
+    top_peaks: list[int] = []
+    for _err, cy in coarse_scores:
+        if all(abs(cy - p) >= max(4, c_th // 2) for p in top_peaks):
+            top_peaks.append(cy)
+            if len(top_peaks) >= 4:
+                break
+
+    # Stage 2: fine vertical scan around top coarse peaks
+    f_w = max(c_w, min(fine_width, src_w))
+    f_scale = f_w / src_w
+    f_h = max(1, round(src_h * f_scale))
+    f_th = max(1, min(f_h, round(tmpl_h * f_scale)))
+
+    f_img = gray.resize((f_w, f_h), Image.Resampling.BILINEAR)
+    f_tmpl = tmpl.resize((f_w, f_th), Image.Resampling.BILINEAR)
+
+    best_err = 1.0
+    best_fy = 0
+    peak_results: list[tuple[float, int]] = []
+    for c_peak in top_peaks:
+        center_fy = round(c_peak * (f_h / c_h))
+        lo_fy = max(0, center_fy - 12)
+        hi_fy = min(f_h - f_th, center_fy + 12)
+        local_best_err = 1.0
+        local_best_fy = center_fy
+        for fy in range(lo_fy, hi_fy + 1):
+            err = _mean_abs_diff(f_img.crop((0, fy, f_w, fy + f_th)), f_tmpl)
+            if err < local_best_err:
+                local_best_err = err
+                local_best_fy = fy
+        peak_results.append((local_best_err, local_best_fy))
+        if local_best_err < best_err:
+            best_err = local_best_err
+            best_fy = local_best_fy
+
+    # Compute second-best error excluding positions within +/- f_th of best_fy
+    second_err = 1.0
+    for err, fy in peak_results:
+        if abs(fy - best_fy) >= f_th and err < second_err:
+            second_err = err
+    for err, cy in coarse_scores:
+        fy_est = round(cy * (f_h / c_h))
+        if abs(fy_est - best_fy) >= f_th:
+            second_err = min(second_err, err)
+            break
+
+    margin = second_err - best_err
+    found = (best_err <= max_error) and (margin >= min_margin)
+    y_found = max(0, min(src_h - tmpl_h, round(best_fy / f_scale)))
+    confidence = max(0.0, min(1.0, 1.0 - best_err))
+
+    res = MatchResult(
+        found=found,
+        y_found=y_found,
+        error=best_err,
+        confidence=confidence,
+        second_best_error=second_err,
+        margin=margin,
+        strip_height=checkpoint.height,
+    )
+
+    if not found and expand_retry_img is not None:
+        exp_gray = expand_retry_img if expand_retry_img.mode == "L" else expand_retry_img.convert("L")
+        ew, eh = exp_gray.size
+        new_h = min(int(checkpoint.height * 1.6), eh // 2)
+        if new_h > checkpoint.height:
+            # Anchor at same trailing edge
+            bottom_edge = checkpoint.y_src + checkpoint.height
+            if checkpoint.y_src > (eh - bottom_edge):
+                new_y = max(0, bottom_edge - new_h)
+            else:
+                new_y = min(eh - new_h, checkpoint.y_src)
+            exp_crop = exp_gray.crop((0, new_y, ew, new_y + new_h))
+            exp_strip = CheckpointStrip(
+                y_src=new_y,
+                height=new_h,
+                template=exp_crop,
+                edge_energy=edge_energy(exp_crop),
+                low_texture=checkpoint.low_texture,
+            )
+            return find_checkpoint(
+                gray,
+                exp_strip,
+                max_error=max_error,
+                min_margin=min_margin,
+                coarse_width=coarse_width,
+                fine_width=fine_width,
+                expand_retry_img=None,
+            )
+
+    return res
