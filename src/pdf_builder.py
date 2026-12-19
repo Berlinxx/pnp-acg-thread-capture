@@ -6,6 +6,27 @@ import tempfile
 import img2pdf
 from PIL import Image
 
+from . import config
+
+
+def get_paper_layout_fun(
+    paper_size: str = config.DEFAULT_PAPER_SIZE,
+    orientation: str = config.DEFAULT_ORIENTATION,
+):
+    if paper_size not in config.PAPER_SIZES_MM:
+        raise ValueError(f"Unknown paper size: {paper_size!r}")
+    dims = config.PAPER_SIZES_MM[paper_size]
+    if dims is None:
+        return None
+    if orientation not in ("landscape", "portrait"):
+        raise ValueError(f"Unknown orientation: {orientation!r} (expected 'landscape' or 'portrait').")
+    w_mm, h_mm = dims
+    if orientation == "landscape" and w_mm < h_mm:
+        w_mm, h_mm = h_mm, w_mm
+    elif orientation == "portrait" and w_mm > h_mm:
+        w_mm, h_mm = h_mm, w_mm
+    return img2pdf.get_layout_fun((img2pdf.mm_to_pt(w_mm), img2pdf.mm_to_pt(h_mm)))
+
 
 def _write_atomic(dest_path: Path, pdf_bytes: bytes) -> None:
     tmp_path = dest_path.with_name(f".{dest_path.name}.tmp")
@@ -68,19 +89,27 @@ def build_sequential_pdfs(
     frame_files: list[str | os.PathLike[str]],
     pages_dir: str | os.PathLike[str],
     base_name: str,
+    paper_size: str = config.DEFAULT_PAPER_SIZE,
+    orientation: str = config.DEFAULT_ORIENTATION,
+    fit_a4: bool | None = None,
 ) -> list[str]:
     out_dir = Path(pages_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ensure_no_pdf_collision(out_dir, base_name)
+
+    kwargs: dict = {}
+    layout_fun = None if fit_a4 is False else get_paper_layout_fun(paper_size, orientation)
+    if layout_fun is not None:
+        kwargs["layout_fun"] = layout_fun
 
     page_pdfs: list[str] = []
     for idx, frame in enumerate(frame_files, start=1):
         png_path = Path(frame)
         dest_path = out_dir / f"{base_name}_{idx:03d}.pdf"
         try:
-            pdf_bytes = img2pdf.convert(str(png_path))
+            pdf_bytes = img2pdf.convert(str(png_path), **kwargs)
         except img2pdf.AlphaChannelError:
-            pdf_bytes = img2pdf.convert(_png_to_rgb_bytes(png_path))
+            pdf_bytes = img2pdf.convert(_png_to_rgb_bytes(png_path), **kwargs)
         _write_atomic(dest_path, pdf_bytes)
         page_pdfs.append(str(dest_path))
 
@@ -91,7 +120,9 @@ def build_merged_pdf(
     frame_files: list[str | os.PathLike[str]],
     merged_path: str | os.PathLike[str],
     reverse_chronological: bool = True,
-    fit_a4: bool = True,
+    fit_a4: bool | None = None,
+    paper_size: str = config.DEFAULT_PAPER_SIZE,
+    orientation: str = config.DEFAULT_ORIENTATION,
 ) -> str:
     dest_path = Path(merged_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -100,10 +131,9 @@ def build_merged_pdf(
 
     ordered = [Path(f) for f in (reversed(frame_files) if reverse_chronological else frame_files)]
     kwargs: dict = {}
-    if fit_a4:
-        kwargs["layout_fun"] = img2pdf.get_layout_fun(
-            (img2pdf.mm_to_pt(210), img2pdf.mm_to_pt(297))
-        )
+    layout_fun = None if fit_a4 is False else get_paper_layout_fun(paper_size, orientation)
+    if layout_fun is not None:
+        kwargs["layout_fun"] = layout_fun
 
     try:
         pdf_bytes = img2pdf.convert([str(p) for p in ordered], **kwargs)
@@ -131,14 +161,23 @@ def export_pdfs(
     flat: bool = False,
     make_merged: bool = True,
     reverse_chronological: bool = True,
-    fit_a4: bool = True,
+    fit_a4: bool | None = None,
+    paper_size: str = config.DEFAULT_PAPER_SIZE,
+    orientation: str = config.DEFAULT_ORIENTATION,
 ) -> dict:
     sess = Path(session_dir)
     pages_dir = sess if flat else (sess / "pages")
     merged_path = (sess / f"{base_name}_MERGED.pdf") if make_merged else None
 
     ensure_no_pdf_collision(pages_dir, base_name, merged_path=merged_path)
-    page_pdfs = build_sequential_pdfs(frame_files, pages_dir, base_name)
+    page_pdfs = build_sequential_pdfs(
+        frame_files,
+        pages_dir,
+        base_name,
+        paper_size=paper_size,
+        orientation=orientation,
+        fit_a4=fit_a4,
+    )
     merged_out: str | None = None
     if make_merged and merged_path is not None:
         merged_out = build_merged_pdf(
@@ -146,6 +185,8 @@ def export_pdfs(
             merged_path,
             reverse_chronological=reverse_chronological,
             fit_a4=fit_a4,
+            paper_size=paper_size,
+            orientation=orientation,
         )
 
     return {

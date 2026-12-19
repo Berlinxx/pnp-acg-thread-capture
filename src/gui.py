@@ -72,6 +72,7 @@ def launch_gui() -> None:
     event_q: queue.Queue[tuple[str, dict]] = queue.Queue()
     stop_event = threading.Event()
     pause_event = threading.Event()
+    minimized_event = threading.Event()
     state: dict = {
         "running": False,
         "session_dir": None,
@@ -86,6 +87,8 @@ def launch_gui() -> None:
     merged_pdf_var = tk.BooleanVar(value=True)
     manifest_var = tk.BooleanVar(value=True)
     direction_var = tk.StringVar(value=config.DEFAULT_DIRECTION)
+    paper_var = tk.StringVar(value=config.DEFAULT_PAPER_SIZE)
+    orient_var = tk.StringVar(value=config.DEFAULT_ORIENTATION)
     delay_var = tk.StringVar(value="4")
     ticks_var = tk.StringVar(value=str(config.DEFAULT_SCROLL_TICKS))
     max_frames_var = tk.StringVar(value=str(config.MAX_FRAMES))
@@ -160,7 +163,7 @@ def launch_gui() -> None:
     dir_up_rb.pack(side="left")
 
     vals_frame = tk.Frame(num_frame, bg=BG)
-    vals_frame.pack(fill="x")
+    vals_frame.pack(fill="x", pady=(0, 4))
     tk.Label(vals_frame, text="Delay (sec):", bg=BG, fg=FG).pack(side="left")
     delay_entry = tk.Entry(vals_frame, textvariable=delay_var, width=5, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
     delay_entry.pack(side="left", padx=(4, 12))
@@ -171,6 +174,34 @@ def launch_gui() -> None:
     max_entry = tk.Entry(vals_frame, textvariable=max_frames_var, width=6, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
     max_entry.pack(side="left", padx=(4, 0))
 
+    paper_frame = tk.Frame(num_frame, bg=BG)
+    paper_frame.pack(fill="x")
+    tk.Label(paper_frame, text="Paper Size:", bg=BG, fg=FG).pack(side="left")
+    paper_combo = ttk.Combobox(
+        paper_frame,
+        textvariable=paper_var,
+        values=tuple(config.PAPER_SIZES_MM.keys()),
+        state="readonly",
+        width=16,
+    )
+    paper_combo.pack(side="left", padx=(4, 12))
+    tk.Label(paper_frame, text="Orientation:", bg=BG, fg=FG).pack(side="left")
+    orient_combo = ttk.Combobox(
+        paper_frame,
+        textvariable=orient_var,
+        values=("landscape", "portrait"),
+        state="readonly",
+        width=10,
+    )
+    orient_combo.pack(side="left", padx=(4, 0))
+
+    def _sync_orient_state(*_args) -> None:
+        if state["running"]:
+            return
+        orient_combo.configure(state="disabled" if paper_var.get() == "Original" else "readonly")
+
+    paper_var.trace_add("write", _sync_orient_state)
+
     btn_frame = tk.Frame(frame, bg=BG)
     btn_frame.grid(row=5, column=0, columnspan=3, sticky="ew", padx=8, pady=(8, 4))
 
@@ -180,6 +211,10 @@ def launch_gui() -> None:
         st = "normal" if enabled else "disabled"
         for w in input_widgets:
             w.configure(state=st)
+        paper_combo.configure(state="readonly" if enabled else "disabled")
+        orient_combo.configure(
+            state=("disabled" if (not enabled or paper_var.get() == "Original") else "readonly")
+        )
         start_btn.configure(state=st)
         pause_btn.configure(state="disabled" if enabled else "normal")
         stop_btn.configure(state="disabled" if enabled else "normal")
@@ -248,6 +283,12 @@ def launch_gui() -> None:
                 )
                 time.sleep(1.0)
 
+            # Auto-minimize GUI on main thread before Frame 1 so it is never captured
+            minimized_event.clear()
+            event_q.put(("minimize", {}))
+            minimized_event.wait(timeout=1.5)
+            time.sleep(0.35)
+
             started_at_pht = custody.now_pht_iso()
 
             def _on_progress(p: dict) -> None:
@@ -284,7 +325,13 @@ def launch_gui() -> None:
                 merged_path = (sess / f"{cfg['base_name']}_MERGED.pdf") if opts["merged_pdf"] else None
                 pdf_builder.ensure_no_pdf_collision(pages_dir, cfg["base_name"], merged_path=merged_path)
                 page_pdfs = (
-                    pdf_builder.build_sequential_pdfs(summary["frame_files"], pages_dir, cfg["base_name"])
+                    pdf_builder.build_sequential_pdfs(
+                        summary["frame_files"],
+                        pages_dir,
+                        cfg["base_name"],
+                        paper_size=opts["paper_size"],
+                        orientation=opts["orientation"],
+                    )
                     if opts["seq_pdf"]
                     else []
                 )
@@ -293,7 +340,8 @@ def launch_gui() -> None:
                         summary["frame_files"],
                         merged_path,
                         reverse_chronological=(opts["direction"] == "up"),
-                        fit_a4=True,
+                        paper_size=opts["paper_size"],
+                        orientation=opts["orientation"],
                     )
                     if opts["merged_pdf"] and merged_path is not None
                     else None
@@ -371,6 +419,8 @@ def launch_gui() -> None:
             "merged_pdf": bool(merged_pdf_var.get()),
             "manifest": bool(manifest_var.get()),
             "direction": direction_var.get(),
+            "paper_size": paper_var.get(),
+            "orientation": orient_var.get(),
         }
 
         if opts["flat"]:
@@ -439,12 +489,18 @@ def launch_gui() -> None:
                 kind, payload = event_q.get_nowait()
             except queue.Empty:
                 break
-            if kind == "progress":
+            if kind == "minimize":
+                root.iconify()
+                root.update_idletasks()
+                minimized_event.set()
+            elif kind == "progress":
                 status_var.set(str(payload.get("status", "")).capitalize())
                 frames_var.set(str(payload.get("captured_count", 0)))
                 skipped_var.set(str(payload.get("skipped_duplicates", 0)))
                 msg_var.set(str(payload.get("message", "")))
             elif kind == "done":
+                root.deiconify()
+                root.lift()
                 state["running"] = False
                 _set_inputs_enabled(True)
                 pause_btn.configure(text="Pause")
@@ -469,6 +525,8 @@ def launch_gui() -> None:
                     if state["manifest_json"]:
                         verify_btn.configure(state="normal")
             elif kind == "error":
+                root.deiconify()
+                root.lift()
                 state["running"] = False
                 _set_inputs_enabled(True)
                 pause_btn.configure(text="Pause")

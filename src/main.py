@@ -33,6 +33,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-pdf", action="store_true", help="Skip PDF generation.")
     parser.add_argument("--no-merged", action="store_true", help="Generate sequential PDFs only.")
     parser.add_argument("--no-reverse", action="store_true", help="Keep raw capture order in merged PDF.")
+    parser.add_argument(
+        "--paper-size",
+        choices=tuple(config.PAPER_SIZES_MM.keys()),
+        default=config.DEFAULT_PAPER_SIZE,
+        help="PDF paper size (or 'Original' for raw pixel dimensions).",
+    )
+    parser.add_argument(
+        "--orientation",
+        choices=("landscape", "portrait"),
+        default=config.DEFAULT_ORIENTATION,
+        help="PDF page orientation (ignored when --paper-size Original).",
+    )
     parser.add_argument("--no-manifest", action="store_true", help="Skip SHA-256 chain-of-custody manifest.")
     return parser.parse_args(argv)
 
@@ -113,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
                 flat=args.flat,
                 make_merged=not args.no_merged,
                 reverse_chronological=reverse_chronological,
+                paper_size=args.paper_size,
+                orientation=args.orientation,
             )
             summary.update(pdf_summary)
         except FileExistsError as exc:

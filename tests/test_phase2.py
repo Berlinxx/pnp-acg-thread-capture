@@ -107,6 +107,32 @@ class TestPdfBuilder(unittest.TestCase):
             self.assertTrue(merged.is_file())
             self.assertEqual(_pdf_page_count(merged), 100)
 
+    def test_paper_sizes_and_orientations_applied_to_seq_and_merged(self) -> None:
+        self.assertIsNone(pdf_builder.get_paper_layout_fun("Original", "landscape"))
+        cases = (
+            ("A4", "landscape", 841.89, 595.28),
+            ("Letter", "portrait", 612.0, 792.0),
+            ("Folio (PH Long)", "landscape", 936.0, 612.0),
+        )
+        mbox_re = re.compile(rb"/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            f = _save_png(t / "src_001.png", (70, 80, 90), size=(300, 200))
+            for idx, (paper, orient, exp_w, exp_h) in enumerate(cases):
+                res = pdf_builder.export_pdfs(
+                    [f],
+                    t / f"sess_{idx}",
+                    f"p{idx}",
+                    paper_size=paper,
+                    orientation=orient,
+                )
+                for pdf_file in (Path(res["page_pdfs"][0]), Path(res["merged_pdf"])):
+                    m = mbox_re.search(pdf_file.read_bytes())
+                    self.assertIsNotNone(m, f"No MediaBox in {pdf_file}")
+                    w, h = float(m.group(1)), float(m.group(2))
+                    self.assertAlmostEqual(w, exp_w, delta=2.0)
+                    self.assertAlmostEqual(h, exp_h, delta=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
