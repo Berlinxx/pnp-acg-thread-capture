@@ -5,8 +5,9 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 
-from .config import CLOUD_PATH_MARKERS, MIN_FREE_BYTES
+from .config import CLOUD_PATH_MARKERS, MIN_FREE_BYTES, SCROLL_NOTCH_DELAY_SEC
 
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 MOUSEEVENTF_WHEEL = 0x0800
@@ -126,9 +127,18 @@ def clamp_rect_to_bounds(
     return (left, top, right, bottom)
 
 
-def scroll_at(hwnd: int, x: int, y: int, ticks: int) -> bool:
+def scroll_at(
+    hwnd: int,
+    x: int,
+    y: int,
+    ticks: int,
+    notch_delay: float = SCROLL_NOTCH_DELAY_SEC,
+) -> bool:
+    notch_count = abs(int(ticks))
+    if not hwnd or notch_count == 0:
+        return False
     fg_hwnd, _ = get_foreground_window()
-    if not hwnd or fg_hwnd != hwnd or is_window_minimized(hwnd):
+    if fg_hwnd != hwnd or is_window_minimized(hwnd):
         return False
     rect = get_window_rect(hwnd)
     if rect is None:
@@ -137,9 +147,17 @@ def scroll_at(hwnd: int, x: int, y: int, ticks: int) -> bool:
     tx = max(left, min(int(x), right - 1))
     ty = max(top, min(int(y), bottom - 1))
     _user32.SetCursorPos(tx, ty)
-    wheel_data = (int(ticks) * WHEEL_DELTA) & 0xFFFFFFFF
-    _user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, wheel_data, 0)
-    return True
+    step_delta = (WHEEL_DELTA if int(ticks) > 0 else -WHEEL_DELTA) & 0xFFFFFFFF
+    fired = False
+    for i in range(notch_count):
+        fg_now, _ = get_foreground_window()
+        if fg_now != hwnd or is_window_minimized(hwnd):
+            break
+        _user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, step_delta, 0)
+        fired = True
+        if notch_delay > 0 and i < notch_count - 1:
+            time.sleep(notch_delay)
+    return fired
 
 
 def flush_abort_keys() -> None:

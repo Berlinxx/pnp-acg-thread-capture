@@ -21,7 +21,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip interactive warning prompt when output path looks cloud-synced.",
     )
     parser.add_argument("--delay", type=int, default=4, help="Countdown seconds before capture.")
-    parser.add_argument("--ticks", type=int, default=config.DEFAULT_SCROLL_TICKS, help="Scroll ticks per step.")
+    parser.add_argument(
+        "--direction",
+        choices=("down", "up"),
+        default=config.DEFAULT_DIRECTION,
+        help="Scroll direction: 'down' (start->bottom) or 'up' (bottom->start).",
+    )
+    parser.add_argument("--ticks", type=int, default=config.DEFAULT_SCROLL_TICKS, help="Scroll notch magnitude per step.")
     parser.add_argument("--settle", type=float, default=config.DEFAULT_SETTLE_SEC, help="Settle wait after scroll.")
     parser.add_argument("--max-frames", type=int, default=config.MAX_FRAMES, help="Maximum frames to capture.")
     parser.add_argument("--no-pdf", action="store_true", help="Skip PDF generation.")
@@ -73,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
 
     win_env.enable_dpi_awareness()
 
-    print("Click inside the Messenger message area and leave cursor over the chat bubbles.", file=sys.stderr)
+    print("Click inside the Messenger chat bubbles.", file=sys.stderr)
     for sec in range(max(0, args.delay), 0, -1):
         print(f"Starting in {sec}...", file=sys.stderr)
         time.sleep(1)
@@ -84,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
             base_name=base_name,
             out_dir=out_check["path"],
             flat=args.flat,
+            direction=args.direction,
             scroll_ticks=args.ticks,
             settle_sec=args.settle,
             max_frames=args.max_frames,
@@ -97,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
 
     pdf_summary = None
     if summary["frame_files"] and not args.no_pdf:
+        reverse_chronological = (args.direction == "up") and (not args.no_reverse)
         try:
             pdf_summary = pdf_builder.export_pdfs(
                 frame_files=summary["frame_files"],
@@ -104,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
                 base_name=summary["base_name"],
                 flat=args.flat,
                 make_merged=not args.no_merged,
-                reverse_chronological=not args.no_reverse,
+                reverse_chronological=reverse_chronological,
             )
             summary.update(pdf_summary)
         except FileExistsError as exc:

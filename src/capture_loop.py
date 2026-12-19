@@ -79,6 +79,7 @@ def run_capture(
     out_dir: str | Path,
     *,
     flat: bool = False,
+    direction: str = config.DEFAULT_DIRECTION,
     scroll_ticks: int = config.DEFAULT_SCROLL_TICKS,
     settle_sec: float = config.DEFAULT_SETTLE_SEC,
     retry_backoffs: tuple[float, ...] = config.RETRY_BACKOFFS,
@@ -102,6 +103,11 @@ def run_capture(
     on_progress: ProgressFn | None = None,
 ) -> dict:
     clean_name = win_env.sanitize_base_name(base_name)
+    if direction not in ("down", "up"):
+        raise ValueError(f"Invalid scroll direction: {direction!r} (expected 'down' or 'up').")
+    signed_ticks = -abs(int(scroll_ticks)) if direction == "down" else abs(int(scroll_ticks))
+    nudge_back, nudge_fwd = (1, -2) if direction == "down" else (-1, 2)
+    end_reason = "BOTTOM_REACHED" if direction == "down" else "TOP_REACHED"
     out_path = Path(out_dir).expanduser().resolve()
     if flat:
         session_dir = out_path
@@ -200,7 +206,7 @@ def run_capture(
                 reason = "ABORTED_BY_USER"
                 break
 
-            scrolled = scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], scroll_ticks)
+            scrolled = scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], signed_ticks)
             if not scrolled:
                 continue
 
@@ -237,9 +243,9 @@ def run_capture(
                     aborted = True
                     break
                 if attempt_idx >= 1:
-                    scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], -1)
+                    scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], nudge_back)
                     sleep_fn(0.25)
-                    scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], 2)
+                    scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], nudge_fwd)
                 sleep_fn(backoff)
                 if _should_stop():
                     aborted = True
@@ -262,7 +268,7 @@ def run_capture(
                 identical_streak += 1
                 _emit("running", f"Duplicate frame skipped ({identical_streak}/{max_identical_before_stop}).")
                 if identical_streak >= max_identical_before_stop:
-                    reason = "TOP_REACHED"
+                    reason = end_reason
                     break
 
         _emit("done", f"Capture complete ({reason}).")
@@ -270,6 +276,7 @@ def run_capture(
             "session_dir": str(session_dir),
             "raw_dir": str(raw_dir),
             "base_name": clean_name,
+            "direction": direction,
             "window_title": window_title,
             "rect": list(rect),
             "scroll_anchor": list(scroll_anchor),

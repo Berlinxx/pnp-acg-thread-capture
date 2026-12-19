@@ -1,10 +1,11 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from PIL import Image, ImageDraw
 
-from src import capture_loop, config, dedup, win_env
+from src import capture_loop, config, dedup, main, win_env
 
 
 def _make_img(color: tuple[int, int, int], box: tuple[int, int, int, int] | None = None) -> Image.Image:
@@ -102,6 +103,7 @@ class TestCaptureLoop(unittest.TestCase):
                 base_name="thread1",
                 out_dir=tmp,
                 flat=False,
+                direction="up",
                 retry_backoffs=(0.0, 0.0),
                 settle_sec=0.0,
                 max_identical_before_stop=2,
@@ -120,14 +122,86 @@ class TestCaptureLoop(unittest.TestCase):
             )
 
             self.assertEqual(events[0], "capture")
-            self.assertTrue(events[1].startswith("scroll:"))
+            self.assertEqual(events[1], f"scroll:{config.DEFAULT_SCROLL_TICKS}")
             self.assertEqual(res["reason"], "TOP_REACHED")
+            self.assertEqual(res["direction"], "up")
             self.assertEqual(res["captured_count"], 3)
             self.assertEqual(res["skipped_duplicates"], 2)
             names = [Path(p).name for p in res["frame_files"]]
             self.assertEqual(names, ["thread1_001.png", "thread1_002.png", "thread1_003.png"])
             for p in res["frame_files"]:
                 self.assertTrue(Path(p).is_file())
+
+    def test_direction_down_default_and_nudge(self) -> None:
+        scroll_ticks_seen: list[int] = []
+        static_img = _make_img((15, 15, 15))
+        with tempfile.TemporaryDirectory() as tmp:
+            res = capture_loop.run_capture(
+                base_name="downcase",
+                out_dir=tmp,
+                retry_backoffs=(0.0, 0.0),
+                settle_sec=0.0,
+                max_identical_before_stop=1,
+                target_hwnd=101,
+                window_title="Messenger",
+                capture_fn=lambda _r: static_img,
+                scroll_fn=lambda _h, _x, _y, t: (scroll_ticks_seen.append(t) or True),
+                abort_fn=lambda: False,
+                flush_abort_fn=lambda: None,
+                foreground_fn=lambda: (101, "Messenger"),
+                window_rect_fn=lambda _h: (0, 0, 400, 300),
+                is_minimized_fn=lambda _h: False,
+                cursor_pos_fn=lambda: (200, 150),
+                monitor_bounds_fn=lambda: (0, 0, 1920, 1080),
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(res["direction"], "down")
+        self.assertEqual(res["reason"], "BOTTOM_REACHED")
+        self.assertEqual(scroll_ticks_seen, [-config.DEFAULT_SCROLL_TICKS, 1, -2])
+
+    def test_scroll_at_discrete_notches(self) -> None:
+        deltas: list[int] = []
+        with (
+            mock.patch.object(win_env, "get_foreground_window", return_value=(42, "Edge")),
+            mock.patch.object(win_env, "is_window_minimized", return_value=False),
+            mock.patch.object(win_env, "get_window_rect", return_value=(0, 0, 800, 600)),
+            mock.patch.object(win_env._user32, "SetCursorPos"),
+            mock.patch.object(win_env._user32, "mouse_event", side_effect=lambda _f, _dx, _dy, d, _e: deltas.append(d)),
+            mock.patch.object(win_env.time, "sleep"),
+        ):
+            self.assertTrue(win_env.scroll_at(42, 100, 100, -4, notch_delay=0.01))
+            self.assertEqual(deltas, [(-120) & 0xFFFFFFFF] * 4)
+            deltas.clear()
+            self.assertTrue(win_env.scroll_at(42, 100, 100, 3, notch_delay=0.01))
+            self.assertEqual(deltas, [120] * 3)
+
+    def test_cli_direction_controls_reverse_chronological(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_frame = str(Path(tmp) / "c_001.png")
+            _make_img((10, 10, 10)).save(fake_frame)
+            fake_cap = {
+                "session_dir": tmp,
+                "raw_dir": tmp,
+                "base_name": "c",
+                "direction": "down",
+                "window_title": "M",
+                "rect": [0, 0, 10, 10],
+                "scroll_anchor": [5, 5],
+                "captured_count": 1,
+                "skipped_duplicates": 0,
+                "reason": "BOTTOM_REACHED",
+                "frame_files": [fake_frame],
+            }
+            for direction, expected_rev in (("down", False), ("up", True)):
+                with (
+                    mock.patch.object(main.win_env, "enable_dpi_awareness"),
+                    mock.patch.object(main, "run_capture", return_value=fake_cap),
+                    mock.patch.object(main.pdf_builder, "export_pdfs", return_value={"pages_dir": tmp, "page_pdfs": [], "merged_pdf": None, "page_count": 0}) as exp_mock,
+                    mock.patch("builtins.print"),
+                ):
+                    rc = main.main(["--name", "c", "--out", tmp, "--delay", "0", "--direction", direction, "--no-manifest"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(exp_mock.call_args.kwargs["reverse_chronological"], expected_rev)
 
     def test_esc_abort_and_flat_mode(self) -> None:
         calls = {"abort": 0}

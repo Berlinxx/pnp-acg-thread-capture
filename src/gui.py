@@ -85,6 +85,7 @@ def launch_gui() -> None:
     seq_pdf_var = tk.BooleanVar(value=True)
     merged_pdf_var = tk.BooleanVar(value=True)
     manifest_var = tk.BooleanVar(value=True)
+    direction_var = tk.StringVar(value=config.DEFAULT_DIRECTION)
     delay_var = tk.StringVar(value="4")
     ticks_var = tk.StringVar(value=str(config.DEFAULT_SCROLL_TICKS))
     max_frames_var = tk.StringVar(value=str(config.MAX_FRAMES))
@@ -149,20 +150,31 @@ def launch_gui() -> None:
 
     num_frame = tk.Frame(frame, bg=BG)
     num_frame.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
-    tk.Label(num_frame, text="Delay (sec):", bg=BG, fg=FG).pack(side="left")
-    delay_entry = tk.Entry(num_frame, textvariable=delay_var, width=5, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
+    dir_frame = tk.Frame(num_frame, bg=BG)
+    dir_frame.pack(fill="x", pady=(0, 4))
+    tk.Label(dir_frame, text="Direction:", bg=BG, fg=FG).pack(side="left")
+    rb_kw = dict(bg=BG, fg=FG, selectcolor=ENTRY_BG, activebackground=BG, activeforeground=FG)
+    dir_down_rb = tk.Radiobutton(dir_frame, text="Down (Start -> Bottom)", value="down", variable=direction_var, **rb_kw)
+    dir_up_rb = tk.Radiobutton(dir_frame, text="Up (Bottom -> Start)", value="up", variable=direction_var, **rb_kw)
+    dir_down_rb.pack(side="left", padx=(6, 10))
+    dir_up_rb.pack(side="left")
+
+    vals_frame = tk.Frame(num_frame, bg=BG)
+    vals_frame.pack(fill="x")
+    tk.Label(vals_frame, text="Delay (sec):", bg=BG, fg=FG).pack(side="left")
+    delay_entry = tk.Entry(vals_frame, textvariable=delay_var, width=5, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
     delay_entry.pack(side="left", padx=(4, 12))
-    tk.Label(num_frame, text="Scroll ticks:", bg=BG, fg=FG).pack(side="left")
-    ticks_entry = tk.Entry(num_frame, textvariable=ticks_var, width=5, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
+    tk.Label(vals_frame, text="Scroll ticks:", bg=BG, fg=FG).pack(side="left")
+    ticks_entry = tk.Entry(vals_frame, textvariable=ticks_var, width=5, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
     ticks_entry.pack(side="left", padx=(4, 12))
-    tk.Label(num_frame, text="Max frames:", bg=BG, fg=FG).pack(side="left")
-    max_entry = tk.Entry(num_frame, textvariable=max_frames_var, width=6, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
+    tk.Label(vals_frame, text="Max frames:", bg=BG, fg=FG).pack(side="left")
+    max_entry = tk.Entry(vals_frame, textvariable=max_frames_var, width=6, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
     max_entry.pack(side="left", padx=(4, 0))
 
     btn_frame = tk.Frame(frame, bg=BG)
     btn_frame.grid(row=5, column=0, columnspan=3, sticky="ew", padx=8, pady=(8, 4))
 
-    input_widgets = [name_entry, out_entry, browse_btn, flat_chk, seq_chk, merged_chk, manifest_chk, delay_entry, ticks_entry, max_entry]
+    input_widgets = [name_entry, out_entry, browse_btn, flat_chk, seq_chk, merged_chk, manifest_chk, dir_down_rb, dir_up_rb, delay_entry, ticks_entry, max_entry]
 
     def _set_inputs_enabled(enabled: bool) -> None:
         st = "normal" if enabled else "disabled"
@@ -230,7 +242,7 @@ def launch_gui() -> None:
                             "status": f"Starting in {sec}s",
                             "captured_count": 0,
                             "skipped_duplicates": 0,
-                            "message": "Click the Messenger chat window and leave cursor over messages.",
+                            "message": "Click inside the Messenger chat bubbles.",
                         },
                     )
                 )
@@ -245,6 +257,7 @@ def launch_gui() -> None:
                 base_name=cfg["base_name"],
                 out_dir=out_path,
                 flat=opts["flat"],
+                direction=opts["direction"],
                 scroll_ticks=cfg["ticks"],
                 max_frames=cfg["max_frames"],
                 stop_event=stop_event,
@@ -279,7 +292,7 @@ def launch_gui() -> None:
                     pdf_builder.build_merged_pdf(
                         summary["frame_files"],
                         merged_path,
-                        reverse_chronological=True,
+                        reverse_chronological=(opts["direction"] == "up"),
                         fit_a4=True,
                     )
                     if opts["merged_pdf"] and merged_path is not None
@@ -357,6 +370,7 @@ def launch_gui() -> None:
             "seq_pdf": bool(seq_pdf_var.get()),
             "merged_pdf": bool(merged_pdf_var.get()),
             "manifest": bool(manifest_var.get()),
+            "direction": direction_var.get(),
         }
 
         if opts["flat"]:
@@ -385,7 +399,7 @@ def launch_gui() -> None:
         status_var.set("Starting")
         frames_var.set("0")
         skipped_var.set("0")
-        msg_var.set("Click the Messenger chat window and leave cursor over messages.")
+        msg_var.set("Click inside the Messenger chat bubbles.")
 
         t = threading.Thread(target=_worker, args=(cfg, out_check["path"], opts), daemon=True)
         t.start()
