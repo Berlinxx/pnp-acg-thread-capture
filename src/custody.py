@@ -117,6 +117,31 @@ def _build_continuity(capture_summary: dict) -> dict:
     }
 
 
+def cleanup_raw_pngs(
+    frame_files: list[str | os.PathLike[str]],
+    session_dir: str | os.PathLike[str],
+    flat: bool = False,
+) -> int:
+    removed = 0
+    for f in frame_files:
+        p = Path(f)
+        if p.is_file():
+            try:
+                p.unlink()
+                removed += 1
+            except OSError:
+                pass
+    if not flat:
+        raw_dir = Path(session_dir) / "raw"
+        if raw_dir.is_dir():
+            try:
+                if not any(raw_dir.iterdir()):
+                    raw_dir.rmdir()
+            except OSError:
+                pass
+    return removed
+
+
 def write_manifest(
     session_dir: str | os.PathLike[str],
     base_name: str,
@@ -127,6 +152,7 @@ def write_manifest(
     tool_version: str = "0.6.0",
     flat: bool = False,
     pdf_settings: dict | None = None,
+    keep_png: bool = True,
 ) -> dict:
     sess = Path(session_dir).resolve()
     sess.mkdir(parents=True, exist_ok=True)
@@ -135,8 +161,10 @@ def write_manifest(
     ended = ended_at_pht or now_pht_iso()
 
     files: list[dict] = []
-    for raw_path in capture_summary.get("frame_files", []):
-        files.append(file_entry(raw_path, sess, "raw_png"))
+    if keep_png:
+        for raw_path in capture_summary.get("frame_files", []):
+            if Path(raw_path).is_file():
+                files.append(file_entry(raw_path, sess, "raw_png"))
 
     if pdf_summary:
         for page_path in pdf_summary.get("page_pdfs", []):

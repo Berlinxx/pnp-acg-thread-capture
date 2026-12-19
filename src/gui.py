@@ -24,7 +24,13 @@ def validate_gui_inputs(
     delay_str: str,
     ticks_str: str,
     max_frames_str: str,
+    keep_png: bool = True,
+    export_page_pdfs: bool = True,
+    export_merged_pdf: bool = True,
 ) -> dict:
+    if not (keep_png or export_page_pdfs or export_merged_pdf):
+        raise ValueError("Select at least one output format (PNG, PDF per frame, or Merged PDF).")
+
     base_name = win_env.sanitize_base_name(raw_name)
     out_dir = str(raw_out).strip()
     if not out_dir:
@@ -84,6 +90,7 @@ def launch_gui() -> None:
     preview_var = tk.StringVar(value="Preview: (required)")
     out_var = tk.StringVar(value=config.DEFAULT_OUTPUT_ROOT)
     flat_var = tk.BooleanVar(value=False)
+    keep_png_var = tk.BooleanVar(value=True)
     seq_pdf_var = tk.BooleanVar(value=True)
     merged_pdf_var = tk.BooleanVar(value=True)
     manifest_var = tk.BooleanVar(value=True)
@@ -145,14 +152,16 @@ def launch_gui() -> None:
     chk_frame = tk.Frame(frame, bg=BG)
     chk_frame.grid(row=3, column=0, columnspan=3, sticky="w", padx=8, pady=4)
     chk_kw = dict(bg=BG, fg=FG, selectcolor=ENTRY_BG, activebackground=BG, activeforeground=FG)
-    flat_chk = tk.Checkbutton(chk_frame, text="Save directly in selected folder (flat)", variable=flat_var, **chk_kw)
-    seq_chk = tk.Checkbutton(chk_frame, text="Export sequential PDFs", variable=seq_pdf_var, **chk_kw)
-    merged_chk = tk.Checkbutton(chk_frame, text="Export merged chronological PDF", variable=merged_pdf_var, **chk_kw)
+    keep_png_chk = tk.Checkbutton(chk_frame, text="Keep raw PNG images per frame", variable=keep_png_var, **chk_kw)
+    seq_chk = tk.Checkbutton(chk_frame, text="Export PDF per frame", variable=seq_pdf_var, **chk_kw)
+    merged_chk = tk.Checkbutton(chk_frame, text="Compile all frames into one merged PDF", variable=merged_pdf_var, **chk_kw)
     manifest_chk = tk.Checkbutton(chk_frame, text="Generate SHA-256 manifest", variable=manifest_var, **chk_kw)
-    flat_chk.grid(row=0, column=0, sticky="w")
+    flat_chk = tk.Checkbutton(chk_frame, text="Save directly in selected folder (flat)", variable=flat_var, **chk_kw)
+    keep_png_chk.grid(row=0, column=0, sticky="w")
     seq_chk.grid(row=1, column=0, sticky="w")
     merged_chk.grid(row=0, column=1, sticky="w", padx=(14, 0))
     manifest_chk.grid(row=1, column=1, sticky="w", padx=(14, 0))
+    flat_chk.grid(row=2, column=0, columnspan=2, sticky="w")
 
     num_frame = tk.Frame(frame, bg=BG)
     num_frame.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
@@ -221,7 +230,11 @@ def launch_gui() -> None:
     def _sync_orient_state(*_args) -> None:
         if state["running"]:
             return
-        orient_combo.configure(state="disabled" if paper_var.get() == "Original" else "readonly")
+        any_pdf = bool(seq_pdf_var.get() or merged_pdf_var.get())
+        paper_combo.configure(state="readonly" if any_pdf else "disabled")
+        orient_combo.configure(
+            state=("disabled" if (not any_pdf or paper_var.get() == "Original") else "readonly")
+        )
 
     def _sync_mode_state(*_args) -> None:
         if state["running"]:
@@ -229,6 +242,8 @@ def launch_gui() -> None:
         ticks_entry.configure(state="normal" if _current_mode() == "fixed" else "disabled")
 
     paper_var.trace_add("write", _sync_orient_state)
+    seq_pdf_var.trace_add("write", _sync_orient_state)
+    merged_pdf_var.trace_add("write", _sync_orient_state)
     mode_var.trace_add("write", _sync_mode_state)
     ticks_entry.configure(state="disabled")
 
@@ -238,7 +253,7 @@ def launch_gui() -> None:
     btn_frame = tk.Frame(frame, bg=BG)
     btn_frame.grid(row=5, column=0, columnspan=3, sticky="ew", padx=8, pady=(8, 4))
 
-    input_widgets = [name_entry, out_entry, browse_btn, flat_chk, seq_chk, merged_chk, manifest_chk, dir_down_rb, dir_up_rb, delay_entry, max_entry]
+    input_widgets = [name_entry, out_entry, browse_btn, keep_png_chk, flat_chk, seq_chk, merged_chk, manifest_chk, dir_down_rb, dir_up_rb, delay_entry, max_entry]
 
     def _set_inputs_enabled(enabled: bool) -> None:
         st = "normal" if enabled else "disabled"
@@ -246,9 +261,10 @@ def launch_gui() -> None:
             w.configure(state=st)
         ticks_entry.configure(state=("normal" if (enabled and _current_mode() == "fixed") else "disabled"))
         mode_combo.configure(state="readonly" if enabled else "disabled")
-        paper_combo.configure(state="readonly" if enabled else "disabled")
+        any_pdf = bool(seq_pdf_var.get() or merged_pdf_var.get())
+        paper_combo.configure(state="readonly" if (enabled and any_pdf) else "disabled")
         orient_combo.configure(
-            state=("disabled" if (not enabled or paper_var.get() == "Original") else "readonly")
+            state=("disabled" if (not enabled or not any_pdf or paper_var.get() == "Original") else "readonly")
         )
         fit_btn.configure(state=st)
         start_btn.configure(state=st)
@@ -391,6 +407,9 @@ def launch_gui() -> None:
                 }
                 summary.update(pdf_summary)
 
+            if summary["frame_files"] and not opts["keep_png"]:
+                custody.cleanup_raw_pngs(summary["frame_files"], summary["session_dir"], flat=opts["flat"])
+
             ended_at_pht = custody.now_pht_iso()
             if summary["frame_files"] and opts["manifest"]:
                 event_q.put(
@@ -412,6 +431,7 @@ def launch_gui() -> None:
                     started_at_pht=started_at_pht,
                     ended_at_pht=ended_at_pht,
                     flat=opts["flat"],
+                    keep_png=opts["keep_png"],
                     pdf_settings={
                         "paper_size": opts["paper_size"],
                         "orientation": opts["orientation"],
@@ -436,6 +456,9 @@ def launch_gui() -> None:
                 delay_var.get(),
                 ticks_var.get(),
                 max_frames_var.get(),
+                keep_png=bool(keep_png_var.get()),
+                export_page_pdfs=bool(seq_pdf_var.get()),
+                export_merged_pdf=bool(merged_pdf_var.get()),
             )
         except ValueError as exc:
             messagebox.showerror("Invalid Input", str(exc), parent=root)
@@ -462,6 +485,7 @@ def launch_gui() -> None:
 
         opts = {
             "flat": bool(flat_var.get()),
+            "keep_png": bool(keep_png_var.get()),
             "seq_pdf": bool(seq_pdf_var.get()),
             "merged_pdf": bool(merged_pdf_var.get()),
             "manifest": bool(manifest_var.get()),

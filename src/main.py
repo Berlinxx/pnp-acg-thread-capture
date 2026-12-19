@@ -36,6 +36,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ticks", type=int, default=config.DEFAULT_SCROLL_TICKS, help="Scroll notch magnitude per step.")
     parser.add_argument("--settle", type=float, default=config.DEFAULT_SETTLE_SEC, help="Settle wait after scroll.")
     parser.add_argument("--max-frames", type=int, default=config.MAX_FRAMES, help="Maximum frames to capture.")
+    parser.add_argument("--no-keep-png", action="store_true", help="Delete raw PNG frames after PDF export succeeds.")
     parser.add_argument("--no-pdf", action="store_true", help="Skip PDF generation.")
     parser.add_argument("--no-merged", action="store_true", help="Generate sequential PDFs only.")
     parser.add_argument("--no-reverse", action="store_true", help="Keep raw capture order in merged PDF.")
@@ -74,6 +75,10 @@ def main(argv: list[str] | None = None) -> int:
 
         launch_gui()
         return 0
+
+    if args.no_keep_png and args.no_pdf:
+        print("ERROR: Cannot combine --no-keep-png with --no-pdf (no output format selected).", file=sys.stderr)
+        return 1
 
     raw_name = args.name if args.name is not None else input("Base name for captures: ").strip()
     try:
@@ -150,6 +155,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
+    if summary["frame_files"] and args.no_keep_png:
+        custody.cleanup_raw_pngs(summary["frame_files"], summary["session_dir"], flat=args.flat)
+
     ended_at_pht = custody.now_pht_iso()
     if summary["frame_files"] and not args.no_manifest:
         try:
@@ -161,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
                 started_at_pht=started_at_pht,
                 ended_at_pht=ended_at_pht,
                 flat=args.flat,
+                keep_png=not args.no_keep_png,
                 pdf_settings={
                     "paper_size": args.paper_size,
                     "orientation": args.orientation,

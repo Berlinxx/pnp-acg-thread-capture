@@ -1,3 +1,4 @@
+from pathlib import Path
 import tempfile
 import threading
 import time
@@ -5,7 +6,7 @@ import unittest
 
 from PIL import Image, ImageDraw
 
-from src import capture_loop, gui
+from src import capture_loop, custody, gui, pdf_builder
 
 
 def _make_img(idx: int) -> Image.Image:
@@ -127,6 +128,50 @@ class TestPhase4(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 gui.validate_gui_inputs(*bad)
+
+        with self.assertRaises(ValueError):
+            gui.validate_gui_inputs(
+                "case_01",
+                r"C:\PNP_Captures",
+                "4",
+                "6",
+                "2000",
+                keep_png=False,
+                export_page_pdfs=False,
+                export_merged_pdf=False,
+            )
+
+    def test_keep_png_false_cleans_raw_and_manifest_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = Path(tmp) / "sess"
+            raw = sess / "raw"
+            raw.mkdir(parents=True)
+            frames = []
+            for i in range(1, 3):
+                fp = raw / f"k_{i:03d}.png"
+                _make_img(i).save(fp, format="PNG")
+                frames.append(str(fp))
+
+            merged_path = pdf_builder.build_merged_pdf(frames, sess / "k_MERGED.pdf")
+            pdf_sum = {"pages_dir": str(sess / "pages"), "page_pdfs": [], "merged_pdf": merged_path, "page_count": 1}
+            cap_sum = {
+                "window_title": "Messenger",
+                "rect": [0, 0, 200, 150],
+                "scroll_anchor": [100, 75],
+                "captured_count": 2,
+                "skipped_duplicates": 0,
+                "reason": "BOTTOM_REACHED",
+                "frame_files": frames,
+            }
+
+            custody.cleanup_raw_pngs(frames, sess, flat=False)
+            self.assertFalse(raw.exists())
+            self.assertTrue(Path(merged_path).is_file())
+
+            m_sum = custody.write_manifest(sess, "k", cap_sum, pdf_summary=pdf_sum, flat=False, keep_png=False)
+            v = custody.verify_manifest(m_sum["manifest_json"])
+            self.assertTrue(v["ok"])
+            self.assertEqual(v["checked"], 1)
 
 
 if __name__ == "__main__":
