@@ -36,10 +36,10 @@ def detect_chat_viewport(
 
 def compute_safe_rect(
     chat_rect: tuple[int, int, int, int],
-    top_inset: int = 48,
-    bottom_inset: int = 76,
+    top_inset: int = 8,
+    bottom_inset: int = 12,
     left_inset: int = 8,
-    right_inset: int = 24,
+    right_inset: int = 22,
 ) -> tuple[int, int, int, int]:
     x1, y1, x2, y2 = (int(v) for v in chat_rect)
     sx1 = x1 + left_inset
@@ -54,6 +54,23 @@ def compute_safe_rect(
         mid_y = (y1 + y2) // 2
         sy1, sy2 = mid_y, mid_y + 1
     return (sx1, sy1, sx2, sy2)
+
+
+def mask_center_overlay(
+    gray_img: Image.Image,
+    box_w_ratio: float = 0.22,
+    box_h: int = 72,
+    fill: int = 128,
+) -> Image.Image:
+    gray = (gray_img if gray_img.mode == "L" else gray_img.convert("L")).copy()
+    w, h = gray.size
+    if w <= 0 or h <= 0 or box_w_ratio <= 0 or box_h <= 0:
+        return gray
+    x1 = int(round(w * (0.5 - box_w_ratio * 0.5)))
+    x2 = int(round(w * (0.5 + box_w_ratio * 0.5)))
+    y1 = max(0, h - int(box_h))
+    gray.paste(fill, (x1, y1, x2, h))
+    return gray
 
 
 def compute_gutter_anchor(

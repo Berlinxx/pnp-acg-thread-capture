@@ -103,6 +103,7 @@ def run_capture(
     pause_event: threading.Event | None = None,
     on_progress: ProgressFn | None = None,
     on_frame_saved: Callable[[str, dict], None] | None = None,
+    neutral_cursor_fn: Callable[[int, tuple[int, int, int, int]], bool] | None = None,
 ) -> dict:
     clean_name = win_env.sanitize_base_name(base_name)
     if mode not in ("smart", "fixed"):
@@ -128,7 +129,10 @@ def run_capture(
     window_rect_fn = window_rect_fn or win_env.get_window_rect
     is_minimized_fn = is_minimized_fn or win_env.is_window_minimized
     cursor_pos_fn = cursor_pos_fn or win_env.get_cursor_pos
+    using_real_scroll = scroll_fn is None
     scroll_fn = scroll_fn or win_env.scroll_at
+    if neutral_cursor_fn is None and using_real_scroll:
+        neutral_cursor_fn = win_env.move_cursor_neutral
     abort_fn = abort_fn or win_env.is_abort_pressed
     flush_abort_fn = flush_abort_fn or win_env.flush_abort_keys
 
@@ -198,8 +202,13 @@ def run_capture(
         safe_rect: tuple[int, int, int, int] | None = None
         px_per_tick: float | None = None
 
+        def _grab_clean() -> Image.Image:
+            if neutral_cursor_fn is not None:
+                neutral_cursor_fn(target_hwnd, rect)
+            return capture_fn(rect)
+
         # Save Frame 1 BEFORE first scroll
-        first_img = capture_fn(rect)
+        first_img = _grab_clean()
         prev_thumb = dedup.make_thumb(first_img)
         _save_frame(
             first_img,
@@ -227,14 +236,14 @@ def run_capture(
                 # Primary 2-tick probe in requested direction
                 scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], dir_sign * probe_ticks)
                 sleep_fn(settle_sec)
-                probe_img = capture_fn(rect)
+                probe_img = _grab_clean()
                 chat_rect = viewport.detect_chat_viewport(first_img, probe_img)
 
                 if chat_rect is None and not _should_stop():
                     # Opposite 2-tick probe fallback
                     scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], -dir_sign * probe_ticks)
                     sleep_fn(settle_sec)
-                    probe_img_alt = capture_fn(rect)
+                    probe_img_alt = _grab_clean()
                     chat_rect = viewport.detect_chat_viewport(probe_img, probe_img_alt)
                     if chat_rect is not None:
                         probe_img = probe_img_alt
@@ -279,7 +288,7 @@ def run_capture(
                             if _should_stop():
                                 reason = "ABORTED_BY_USER"
                                 break
-                            cand_img = capture_fn(rect)
+                            cand_img = _grab_clean()
                             cand_thumb = dedup.make_thumb(cand_img)
                             if dedup.is_duplicate(prev_thumb, cand_thumb, threshold=diff_threshold):
                                 skipped_duplicates += 1
@@ -307,12 +316,12 @@ def run_capture(
 
                         if direction == "down":
                             y_target_min = 0
-                            y_target_ideal = int(safe_h * 0.06)
-                            y_target_max = int(safe_h * 0.24)
+                            y_target_ideal = 6
+                            y_target_max = min(56, max(12, int(safe_h * 0.08)))
                         else:
                             y_target_max = max(0, safe_h - cp.height)
-                            y_target_ideal = max(0, int(safe_h * 0.94) - cp.height)
-                            y_target_min = max(0, int(safe_h * 0.76) - cp.height)
+                            y_target_ideal = max(0, safe_h - cp.height - 6)
+                            y_target_min = max(0, safe_h - cp.height - min(56, max(12, int(safe_h * 0.08))))
 
                         if pending_img is not None:
                             cand_img = pending_img
@@ -327,7 +336,7 @@ def run_capture(
                             if _should_stop():
                                 reason = "ABORTED_BY_USER"
                                 break
-                            cand_img = capture_fn(rect)
+                            cand_img = _grab_clean()
                             total_ticks = first_ticks
 
                         corrections = 0
@@ -349,7 +358,11 @@ def run_capture(
                                 in_band = y_target_min <= y_f <= y_target_max
                                 is_undershot = (y_f > y_target_max) if direction == "down" else (y_f < y_target_min)
 
-                                if in_band:
+                                if in_band or (
+                                    backtracks >= 1
+                                    and is_undershot
+                                    and abs(y_f - y_target_ideal) <= max(1.0, px_per_tick)
+                                ):
                                     shift_px = abs(y_f - cp.y_src)
                                     if total_ticks > 0 and shift_px > 0:
                                         obs_ppt = shift_px / total_ticks
@@ -409,7 +422,7 @@ def run_capture(
                                                 reason = "ABORTED_BY_USER"
                                                 done_session = True
                                                 break
-                                            retry_img = capture_fn(rect)
+                                            retry_img = _grab_clean()
                                             retry_match = checkpoint.find_checkpoint(
                                                 retry_img.crop(safe_rect), cp, expand_retry_img=prev_safe
                                             )
@@ -449,7 +462,7 @@ def run_capture(
                                         done_session = True
                                         break
 
-                                    if corrections >= 6:
+                                    if corrections >= 10:
                                         total_shift = abs(y_f - cp.y_src)
                                         if total_shift >= 5:
                                             overlap_px = max(
@@ -474,7 +487,10 @@ def run_capture(
 
                                     last_y = y_f
                                     rem_px = abs(y_f - y_target_ideal)
-                                    step_ticks = max(1, int(round(rem_px / max(1.0, px_per_tick))))
+                                    if rem_px <= 2.0 * max(1.0, px_per_tick):
+                                        step_ticks = 1
+                                    else:
+                                        step_ticks = max(1, int(round(rem_px / max(1.0, px_per_tick))))
                                     if not _wait_for_ready(
                                         target_hwnd,
                                         foreground_fn,
@@ -491,7 +507,7 @@ def run_capture(
                                     total_ticks += step_ticks
                                     corrections += 1
                                     sleep_fn(settle_sec)
-                                    cand_img = capture_fn(rect)
+                                    cand_img = _grab_clean()
                                     continue
 
                                 # Past target edge (slightly overshot with match still visible)
@@ -502,7 +518,7 @@ def run_capture(
                                     backtracks += 1
                                     px_per_tick = max(10.0, px_per_tick * 0.85)
                                     sleep_fn(settle_sec)
-                                    cand_img = capture_fn(rect)
+                                    cand_img = _grab_clean()
                                     continue
 
                             # Checkpoint missing (overshot) -> Auto-Backtrack
@@ -525,7 +541,7 @@ def run_capture(
                                 backtracks += 1
                                 px_per_tick = max(10.0, px_per_tick * 0.85)
                                 sleep_fn(settle_sec)
-                                cand_img = capture_fn(rect)
+                                cand_img = _grab_clean()
                                 continue
 
                             # Backtracks exhausted -> fallback save if distinct
@@ -576,7 +592,7 @@ def run_capture(
                     reason = "ABORTED_BY_USER"
                     break
 
-                candidate = capture_fn(rect)
+                candidate = _grab_clean()
                 cand_thumb = dedup.make_thumb(candidate)
 
                 if not dedup.is_duplicate(prev_thumb, cand_thumb, threshold=diff_threshold):
@@ -621,7 +637,7 @@ def run_capture(
                     if _should_stop():
                         aborted = True
                         break
-                    retry_img = capture_fn(rect)
+                    retry_img = _grab_clean()
                     retry_thumb = dedup.make_thumb(retry_img)
                     if not dedup.is_duplicate(prev_thumb, retry_thumb, threshold=diff_threshold):
                         identical_streak = 0

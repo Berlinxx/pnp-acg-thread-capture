@@ -88,6 +88,7 @@ class TestPhase6C(unittest.TestCase):
         self.assertEqual(f2["tracking_mode"], "checkpoint_locked")
         self.assertGreaterEqual(f2["scroll_corrections"], 1)
         self.assertIsNotNone(f2["overlap_pct"])
+        self.assertLessEqual(f2["overlap_pct"], 25.0)
 
     def test_overshoot_auto_backtrack_recovers(self) -> None:
         canvas = _make_canvas()

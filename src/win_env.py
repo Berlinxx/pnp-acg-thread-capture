@@ -287,6 +287,25 @@ def clamp_rect_to_bounds(
     return (left, top, right, bottom)
 
 
+def move_cursor_neutral(
+    hwnd: int,
+    rect: tuple[int, int, int, int],
+    settle_sec: float = 0.08,
+) -> bool:
+    fg_hwnd, _ = get_foreground_window()
+    if not hwnd or fg_hwnd != hwnd or is_window_minimized(hwnd):
+        return False
+    left, top, right, bottom = (int(v) for v in rect)
+    if right <= left or bottom <= top:
+        return False
+    tx = max(left, min(left + 12, right - 1))
+    ty = max(top, min(top + 12, bottom - 1))
+    _user32.SetCursorPos(tx, ty)
+    if settle_sec > 0:
+        time.sleep(settle_sec)
+    return True
+
+
 def scroll_at(
     hwnd: int,
     x: int,

@@ -61,6 +61,8 @@ class TestPhase6B(unittest.TestCase):
         chat_rect = (220, 90, 720, 620)
         safe = viewport.compute_safe_rect(chat_rect, top_inset=48, bottom_inset=76, left_inset=8, right_inset=24)
         self.assertEqual(safe, (228, 138, 696, 544))
+        default_safe = viewport.compute_safe_rect(chat_rect)
+        self.assertEqual(default_safe, (228, 98, 698, 608))
         ax, ay = viewport.compute_gutter_anchor(chat_rect, right_offset=18)
         self.assertTrue(chat_rect[0] < ax < chat_rect[2])
         self.assertTrue(chat_rect[1] < ay < chat_rect[3])
@@ -111,6 +113,23 @@ class TestPhase6B(unittest.TestCase):
         ppt = viewport.estimate_px_per_tick(before, after, probe_ticks=2, direction="down")
         self.assertIsNotNone(ppt)
         self.assertAlmostEqual(ppt, 80.0, delta=2.0)
+
+    def test_bottom_message_next_to_jump_button_matches(self) -> None:
+        canvas = _draw_textured_chat_canvas(500, 1400)
+        before = canvas.crop((0, 0, 500, 620))
+        # Draw a floating circular jump-to-bottom overlay at bottom-center of `before`
+        draw = ImageDraw.Draw(before)
+        draw.ellipse((230, 560, 270, 600), fill=(255, 255, 255), outline=(120, 120, 120), width=3)
+        cp = checkpoint.pick_checkpoint(before, direction="down")
+        self.assertTrue(cp.mask_center)
+        self.assertFalse(cp.low_texture)
+
+        # In `after`, real canvas scrolled up by 320px (no jump button over the old position!)
+        after = canvas.crop((0, 320, 500, 940))
+        res = checkpoint.find_checkpoint(after, cp, expand_retry_img=before)
+        expected_y = cp.y_src - 320
+        self.assertTrue(res.found, f"Jump button poisoned match: {res}")
+        self.assertLessEqual(abs(res.y_found - expected_y), 2)
 
     def test_performance_700x900(self) -> None:
         canvas = _draw_textured_chat_canvas(700, 1600)

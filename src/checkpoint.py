@@ -11,6 +11,7 @@ class CheckpointStrip:
     template: Image.Image
     edge_energy: float
     low_texture: bool
+    mask_center: bool = False
 
 
 @dataclass
@@ -30,20 +31,29 @@ def edge_energy(gray_img: Image.Image) -> float:
     return ImageStat.Stat(edges).mean[0] / 255.0
 
 
+def _mask_strip_center(gray_crop: Image.Image, box_w_ratio: float = 0.22, fill: int = 128) -> Image.Image:
+    out = gray_crop.copy()
+    w, h = out.size
+    x1 = int(round(w * (0.5 - box_w_ratio * 0.5)))
+    x2 = int(round(w * (0.5 + box_w_ratio * 0.5)))
+    out.paste(fill, (x1, 0, x2, h))
+    return out
+
+
 def pick_checkpoint(
     safe_img: Image.Image,
     direction: str = "down",
     min_energy: float = 0.04,
-    search_fraction: float = 0.35,
-    min_h: int = 72,
-    max_h: int = 120,
+    search_fraction: float = 0.22,
+    min_h: int = 56,
+    max_h: int = 84,
 ) -> CheckpointStrip:
     gray = safe_img if safe_img.mode == "L" else safe_img.convert("L")
     w, h = gray.size
     if w <= 0 or h <= 0:
         raise ValueError("safe_img must have non-zero dimensions.")
 
-    strip_h = min(h, max(min_h, min(max_h, int(h * 0.14))))
+    strip_h = min(h, max(min_h, min(max_h, int(h * 0.12))))
     step = max(8, strip_h // 6)
     search_span = max(strip_h, int(h * search_fraction))
 
@@ -63,9 +73,12 @@ def pick_checkpoint(
     else:
         raise ValueError(f"Invalid direction: {direction!r}")
 
+    overlay_top = max(0, h - 72)
     for y in candidates:
         crop = gray.crop((0, y, w, y + strip_h))
-        energy = edge_energy(crop)
+        overlaps_jump_btn = direction == "down" and (y + strip_h) > overlay_top
+        energy_img = _mask_strip_center(crop) if overlaps_jump_btn else crop
+        energy = edge_energy(energy_img)
         if energy >= min_energy:
             return CheckpointStrip(
                 y_src=y,
@@ -73,20 +86,40 @@ def pick_checkpoint(
                 template=crop,
                 edge_energy=energy,
                 low_texture=False,
+                mask_center=overlaps_jump_btn,
             )
 
     fallback = gray.crop((0, fallback_y, w, fallback_y + strip_h))
+    overlaps_jump_btn = direction == "down" and (fallback_y + strip_h) > overlay_top
+    energy_img = _mask_strip_center(fallback) if overlaps_jump_btn else fallback
     return CheckpointStrip(
         y_src=fallback_y,
         height=strip_h,
         template=fallback,
-        edge_energy=edge_energy(fallback),
+        edge_energy=edge_energy(energy_img),
         low_texture=True,
+        mask_center=overlaps_jump_btn,
     )
 
 
-def _mean_abs_diff(a: Image.Image, b: Image.Image) -> float:
-    return ImageStat.Stat(ImageChops.difference(a, b)).mean[0] / 255.0
+def _mean_abs_diff(a: Image.Image, b: Image.Image, mask_center: bool = False, box_w_ratio: float = 0.22) -> float:
+    if not mask_center:
+        return ImageStat.Stat(ImageChops.difference(a, b)).mean[0] / 255.0
+    w, h = a.size
+    x1 = int(round(w * (0.5 - box_w_ratio * 0.5)))
+    x2 = int(round(w * (0.5 + box_w_ratio * 0.5)))
+    left_w = max(0, x1)
+    right_w = max(0, w - x2)
+    denom = left_w + right_w
+    if denom <= 0:
+        return ImageStat.Stat(ImageChops.difference(a, b)).mean[0] / 255.0
+    diff = ImageChops.difference(a, b)
+    total = 0.0
+    if left_w > 0:
+        total += ImageStat.Stat(diff.crop((0, 0, x1, h))).mean[0] * left_w
+    if right_w > 0:
+        total += ImageStat.Stat(diff.crop((x2, 0, w, h))).mean[0] * right_w
+    return (total / denom) / 255.0
 
 
 def find_checkpoint(
@@ -126,11 +159,12 @@ def find_checkpoint(
     coarse_step = 2
     coarse_scores: list[tuple[float, int]] = []
     max_cy = c_h - c_th
+    mc = checkpoint.mask_center
     for cy in range(0, max_cy + 1, coarse_step):
-        err = _mean_abs_diff(c_img.crop((0, cy, c_w, cy + c_th)), c_tmpl)
+        err = _mean_abs_diff(c_img.crop((0, cy, c_w, cy + c_th)), c_tmpl, mask_center=mc)
         coarse_scores.append((err, cy))
     if max_cy % coarse_step != 0:
-        err = _mean_abs_diff(c_img.crop((0, max_cy, c_w, max_cy + c_th)), c_tmpl)
+        err = _mean_abs_diff(c_img.crop((0, max_cy, c_w, max_cy + c_th)), c_tmpl, mask_center=mc)
         coarse_scores.append((err, max_cy))
 
     coarse_scores.sort(key=lambda t: t[0])
@@ -162,7 +196,7 @@ def find_checkpoint(
         local_best_err = 1.0
         local_best_fy = center_fy
         for fy in range(lo_fy, hi_fy + 1):
-            err = _mean_abs_diff(f_img.crop((0, fy, f_w, fy + f_th)), f_tmpl)
+            err = _mean_abs_diff(f_img.crop((0, fy, f_w, fy + f_th)), f_tmpl, mask_center=mc)
             if err < local_best_err:
                 local_best_err = err
                 local_best_fy = fy
@@ -213,8 +247,9 @@ def find_checkpoint(
                 y_src=new_y,
                 height=new_h,
                 template=exp_crop,
-                edge_energy=edge_energy(exp_crop),
+                edge_energy=edge_energy(_mask_strip_center(exp_crop) if mc else exp_crop),
                 low_texture=checkpoint.low_texture,
+                mask_center=mc,
             )
             return find_checkpoint(
                 gray,
