@@ -1,0 +1,469 @@
+import os
+from pathlib import Path
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from . import config, custody, pdf_builder, win_env
+from .capture_loop import run_capture
+
+BG = "#1e2024"
+FG = "#f0f2f5"
+MUTED = "#a6adb8"
+ENTRY_BG = "#2b2e35"
+ACCENT = "#2563eb"
+DANGER = "#dc2626"
+WARN = "#d97706"
+
+
+def validate_gui_inputs(
+    raw_name: str,
+    raw_out: str,
+    delay_str: str,
+    ticks_str: str,
+    max_frames_str: str,
+) -> dict:
+    base_name = win_env.sanitize_base_name(raw_name)
+    out_dir = str(raw_out).strip()
+    if not out_dir:
+        raise ValueError("Output folder is required.")
+
+    try:
+        delay = int(str(delay_str).strip())
+    except ValueError as exc:
+        raise ValueError("Delay must be a whole number of seconds.") from exc
+    if delay < 0:
+        raise ValueError("Delay cannot be negative.")
+
+    try:
+        ticks = int(str(ticks_str).strip())
+    except ValueError as exc:
+        raise ValueError("Scroll ticks must be an integer.") from exc
+    if ticks == 0:
+        raise ValueError("Scroll ticks cannot be zero.")
+
+    try:
+        max_frames = int(str(max_frames_str).strip())
+    except ValueError as exc:
+        raise ValueError("Max frames must be an integer.") from exc
+    if max_frames < 1:
+        raise ValueError("Max frames must be at least 1.")
+
+    return {
+        "base_name": base_name,
+        "out_dir": out_dir,
+        "delay": delay,
+        "ticks": ticks,
+        "max_frames": max_frames,
+    }
+
+
+def launch_gui() -> None:
+    win_env.enable_dpi_awareness()
+
+    root = tk.Tk()
+    root.title("PNP-ACG Thread Capture")
+    root.configure(bg=BG)
+    root.resizable(False, False)
+    root.attributes("-topmost", True)
+
+    event_q: queue.Queue[tuple[str, dict]] = queue.Queue()
+    stop_event = threading.Event()
+    pause_event = threading.Event()
+    state: dict = {
+        "running": False,
+        "session_dir": None,
+        "manifest_json": None,
+    }
+
+    name_var = tk.StringVar(value="")
+    preview_var = tk.StringVar(value="Preview: (required)")
+    out_var = tk.StringVar(value=config.DEFAULT_OUTPUT_ROOT)
+    flat_var = tk.BooleanVar(value=False)
+    seq_pdf_var = tk.BooleanVar(value=True)
+    merged_pdf_var = tk.BooleanVar(value=True)
+    manifest_var = tk.BooleanVar(value=True)
+    delay_var = tk.StringVar(value="4")
+    ticks_var = tk.StringVar(value=str(config.DEFAULT_SCROLL_TICKS))
+    max_frames_var = tk.StringVar(value=str(config.MAX_FRAMES))
+
+    status_var = tk.StringVar(value="Idle")
+    frames_var = tk.StringVar(value="0")
+    skipped_var = tk.StringVar(value="0")
+    msg_var = tk.StringVar(value="Ready.")
+
+    def _update_preview(*_args) -> None:
+        raw = name_var.get()
+        if not raw.strip():
+            preview_var.set("Preview: (required)")
+            return
+        try:
+            clean = win_env.sanitize_base_name(raw)
+            preview_var.set(f"Preview: {clean}_001.png")
+        except ValueError as exc:
+            preview_var.set(f"Invalid: {exc}")
+
+    name_var.trace_add("write", _update_preview)
+
+    pad = {"padx": 10, "pady": 4}
+    frame = tk.Frame(root, bg=BG, padx=12, pady=10)
+    frame.pack(fill="both", expand=True)
+
+    def _lbl(parent, text, row, col=0, fg=FG, **kw):
+        w = tk.Label(parent, text=text, bg=BG, fg=fg, anchor="w", **kw)
+        w.grid(row=row, column=col, sticky="w", **pad)
+        return w
+
+    _lbl(frame, "Base Name:", 0, 0)
+    name_entry = tk.Entry(frame, textvariable=name_var, width=36, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
+    name_entry.grid(row=0, column=1, columnspan=2, sticky="ew", **pad)
+
+    preview_lbl = tk.Label(frame, textvariable=preview_var, bg=BG, fg=MUTED, anchor="w", font=("Segoe UI", 8))
+    preview_lbl.grid(row=1, column=1, columnspan=2, sticky="w", padx=10, pady=(0, 4))
+
+    _lbl(frame, "Output Folder:", 2, 0)
+    out_entry = tk.Entry(frame, textvariable=out_var, width=28, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
+    out_entry.grid(row=2, column=1, sticky="ew", **pad)
+
+    def _browse() -> None:
+        chosen = filedialog.askdirectory(initialdir=out_var.get() or config.DEFAULT_OUTPUT_ROOT)
+        if chosen:
+            out_var.set(chosen)
+
+    browse_btn = tk.Button(frame, text="Browse...", command=_browse, bg=ENTRY_BG, fg=FG, relief="flat", padx=8)
+    browse_btn.grid(row=2, column=2, sticky="e", **pad)
+
+    chk_frame = tk.Frame(frame, bg=BG)
+    chk_frame.grid(row=3, column=0, columnspan=3, sticky="w", padx=8, pady=4)
+    chk_kw = dict(bg=BG, fg=FG, selectcolor=ENTRY_BG, activebackground=BG, activeforeground=FG)
+    flat_chk = tk.Checkbutton(chk_frame, text="Save directly in selected folder (flat)", variable=flat_var, **chk_kw)
+    seq_chk = tk.Checkbutton(chk_frame, text="Export sequential PDFs", variable=seq_pdf_var, **chk_kw)
+    merged_chk = tk.Checkbutton(chk_frame, text="Export merged chronological PDF", variable=merged_pdf_var, **chk_kw)
+    manifest_chk = tk.Checkbutton(chk_frame, text="Generate SHA-256 manifest", variable=manifest_var, **chk_kw)
+    flat_chk.grid(row=0, column=0, sticky="w")
+    seq_chk.grid(row=1, column=0, sticky="w")
+    merged_chk.grid(row=0, column=1, sticky="w", padx=(14, 0))
+    manifest_chk.grid(row=1, column=1, sticky="w", padx=(14, 0))
+
+    num_frame = tk.Frame(frame, bg=BG)
+    num_frame.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
+    tk.Label(num_frame, text="Delay (sec):", bg=BG, fg=FG).pack(side="left")
+    delay_entry = tk.Entry(num_frame, textvariable=delay_var, width=5, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
+    delay_entry.pack(side="left", padx=(4, 12))
+    tk.Label(num_frame, text="Scroll ticks:", bg=BG, fg=FG).pack(side="left")
+    ticks_entry = tk.Entry(num_frame, textvariable=ticks_var, width=5, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
+    ticks_entry.pack(side="left", padx=(4, 12))
+    tk.Label(num_frame, text="Max frames:", bg=BG, fg=FG).pack(side="left")
+    max_entry = tk.Entry(num_frame, textvariable=max_frames_var, width=6, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat")
+    max_entry.pack(side="left", padx=(4, 0))
+
+    btn_frame = tk.Frame(frame, bg=BG)
+    btn_frame.grid(row=5, column=0, columnspan=3, sticky="ew", padx=8, pady=(8, 4))
+
+    input_widgets = [name_entry, out_entry, browse_btn, flat_chk, seq_chk, merged_chk, manifest_chk, delay_entry, ticks_entry, max_entry]
+
+    def _set_inputs_enabled(enabled: bool) -> None:
+        st = "normal" if enabled else "disabled"
+        for w in input_widgets:
+            w.configure(state=st)
+        start_btn.configure(state=st)
+        pause_btn.configure(state="disabled" if enabled else "normal")
+        stop_btn.configure(state="disabled" if enabled else "normal")
+
+    def _toggle_pause() -> None:
+        if not state["running"]:
+            return
+        if pause_event.is_set():
+            pause_event.clear()
+            pause_btn.configure(text="Pause")
+        else:
+            pause_event.set()
+            pause_btn.configure(text="Resume")
+
+    def _stop() -> None:
+        if state["running"]:
+            stop_event.set()
+            msg_var.set("Stopping...")
+
+    def _open_folder() -> None:
+        target = state.get("session_dir")
+        if target and Path(target).exists():
+            os.startfile(target)
+
+    def _verify() -> None:
+        mj = state.get("manifest_json")
+        if not mj or not Path(mj).is_file():
+            messagebox.showinfo("Verify Manifest", "No manifest file available for this session.", parent=root)
+            return
+        try:
+            res = custody.verify_manifest(mj)
+        except Exception as exc:
+            messagebox.showerror("Verify Manifest", f"Verification error:\n{exc}", parent=root)
+            return
+        if res["ok"]:
+            messagebox.showinfo(
+                "Verify Manifest - PASS",
+                f"PASS: {res['checked']} file(s) verified with matching SHA-256.",
+                parent=root,
+            )
+        else:
+            messagebox.showwarning(
+                "Verify Manifest - TAMPERED",
+                f"TAMPERED!\nMissing: {len(res['missing'])}\n"
+                f"Mismatched: {len(res['mismatched'])}\n"
+                f"Invalid paths: {len(res['invalid_paths'])}",
+                parent=root,
+            )
+
+    def _worker(cfg: dict, out_path: str, opts: dict) -> None:
+        try:
+            for sec in range(cfg["delay"], 0, -1):
+                if stop_event.is_set() or win_env.is_abort_pressed():
+                    event_q.put(("done", {"aborted_early": True}))
+                    return
+                event_q.put(
+                    (
+                        "progress",
+                        {
+                            "status": f"Starting in {sec}s",
+                            "captured_count": 0,
+                            "skipped_duplicates": 0,
+                            "message": "Click the Messenger chat window and leave cursor over messages.",
+                        },
+                    )
+                )
+                time.sleep(1.0)
+
+            started_at_pht = custody.now_pht_iso()
+
+            def _on_progress(p: dict) -> None:
+                event_q.put(("progress", p))
+
+            summary = run_capture(
+                base_name=cfg["base_name"],
+                out_dir=out_path,
+                flat=opts["flat"],
+                scroll_ticks=cfg["ticks"],
+                max_frames=cfg["max_frames"],
+                stop_event=stop_event,
+                pause_event=pause_event,
+                on_progress=_on_progress,
+            )
+
+            pdf_summary = None
+            want_any_pdf = opts["seq_pdf"] or opts["merged_pdf"]
+            if summary["frame_files"] and want_any_pdf:
+                event_q.put(
+                    (
+                        "progress",
+                        {
+                            "status": "Exporting PDFs",
+                            "captured_count": summary["captured_count"],
+                            "skipped_duplicates": summary["skipped_duplicates"],
+                            "message": "Writing PDFs...",
+                        },
+                    )
+                )
+                sess = Path(summary["session_dir"])
+                pages_dir = sess if opts["flat"] else (sess / "pages")
+                merged_path = (sess / f"{cfg['base_name']}_MERGED.pdf") if opts["merged_pdf"] else None
+                pdf_builder.ensure_no_pdf_collision(pages_dir, cfg["base_name"], merged_path=merged_path)
+                page_pdfs = (
+                    pdf_builder.build_sequential_pdfs(summary["frame_files"], pages_dir, cfg["base_name"])
+                    if opts["seq_pdf"]
+                    else []
+                )
+                merged_out = (
+                    pdf_builder.build_merged_pdf(
+                        summary["frame_files"],
+                        merged_path,
+                        reverse_chronological=True,
+                        fit_a4=True,
+                    )
+                    if opts["merged_pdf"] and merged_path is not None
+                    else None
+                )
+                pdf_summary = {
+                    "pages_dir": str(pages_dir),
+                    "page_pdfs": page_pdfs,
+                    "merged_pdf": merged_out,
+                    "page_count": len(page_pdfs) + (1 if merged_out else 0),
+                }
+                summary.update(pdf_summary)
+
+            ended_at_pht = custody.now_pht_iso()
+            if summary["frame_files"] and opts["manifest"]:
+                event_q.put(
+                    (
+                        "progress",
+                        {
+                            "status": "Hashing",
+                            "captured_count": summary["captured_count"],
+                            "skipped_duplicates": summary["skipped_duplicates"],
+                            "message": "Writing SHA-256 manifest...",
+                        },
+                    )
+                )
+                summary["manifest"] = custody.write_manifest(
+                    session_dir=summary["session_dir"],
+                    base_name=summary["base_name"],
+                    capture_summary=summary,
+                    pdf_summary=pdf_summary,
+                    started_at_pht=started_at_pht,
+                    ended_at_pht=ended_at_pht,
+                    flat=opts["flat"],
+                )
+
+            event_q.put(("done", summary))
+        except Exception as exc:
+            event_q.put(("error", {"error": str(exc)}))
+
+    def _start() -> None:
+        try:
+            cfg = validate_gui_inputs(
+                name_var.get(),
+                out_var.get(),
+                delay_var.get(),
+                ticks_var.get(),
+                max_frames_var.get(),
+            )
+        except ValueError as exc:
+            messagebox.showerror("Invalid Input", str(exc), parent=root)
+            return
+
+        out_check = win_env.check_output_dir(cfg["out_dir"])
+        if not out_check["writable"]:
+            messagebox.showerror(
+                "Output Folder Error",
+                f"Output folder is not writable:\n{out_check['error']}",
+                parent=root,
+            )
+            return
+
+        if out_check["is_cloud"]:
+            proceed = messagebox.askyesno(
+                "Cloud-Synced Folder Warning",
+                f"The selected folder appears to be inside cloud-synced storage ({out_check['cloud_marker']}).\n\n"
+                "Cloud sync may lock or duplicate evidence files.\nProceed anyway?",
+                parent=root,
+            )
+            if not proceed:
+                return
+
+        opts = {
+            "flat": bool(flat_var.get()),
+            "seq_pdf": bool(seq_pdf_var.get()),
+            "merged_pdf": bool(merged_pdf_var.get()),
+            "manifest": bool(manifest_var.get()),
+        }
+
+        if opts["flat"]:
+            try:
+                win_env.ensure_no_collision(out_check["path"], cfg["base_name"])
+                if opts["seq_pdf"] or opts["merged_pdf"]:
+                    merged_p = (
+                        Path(out_check["path"]) / f"{cfg['base_name']}_MERGED.pdf"
+                        if opts["merged_pdf"]
+                        else None
+                    )
+                    pdf_builder.ensure_no_pdf_collision(out_check["path"], cfg["base_name"], merged_path=merged_p)
+            except FileExistsError as exc:
+                messagebox.showerror("File Collision", str(exc), parent=root)
+                return
+
+        stop_event.clear()
+        pause_event.clear()
+        pause_btn.configure(text="Pause")
+        state["running"] = True
+        state["session_dir"] = None
+        state["manifest_json"] = None
+        open_btn.configure(state="disabled")
+        verify_btn.configure(state="disabled")
+        _set_inputs_enabled(False)
+        status_var.set("Starting")
+        frames_var.set("0")
+        skipped_var.set("0")
+        msg_var.set("Click the Messenger chat window and leave cursor over messages.")
+
+        t = threading.Thread(target=_worker, args=(cfg, out_check["path"], opts), daemon=True)
+        t.start()
+
+    start_btn = tk.Button(btn_frame, text="Start Capture", command=_start, bg=ACCENT, fg=FG, relief="flat", padx=12, pady=4)
+    start_btn.pack(side="left", padx=(0, 6))
+    pause_btn = tk.Button(btn_frame, text="Pause", command=_toggle_pause, bg=WARN, fg=FG, relief="flat", padx=10, pady=4, state="disabled")
+    pause_btn.pack(side="left", padx=(0, 6))
+    stop_btn = tk.Button(btn_frame, text="Stop [ESC / F9]", command=_stop, bg=DANGER, fg=FG, relief="flat", padx=10, pady=4, state="disabled")
+    stop_btn.pack(side="left")
+
+    sep = ttk.Separator(frame, orient="horizontal")
+    sep.grid(row=6, column=0, columnspan=3, sticky="ew", pady=8)
+
+    stat_frame = tk.Frame(frame, bg=BG)
+    stat_frame.grid(row=7, column=0, columnspan=3, sticky="ew", padx=8)
+    tk.Label(stat_frame, text="Status:", bg=BG, fg=MUTED).pack(side="left")
+    tk.Label(stat_frame, textvariable=status_var, bg=BG, fg=FG, width=15, anchor="w").pack(side="left", padx=(4, 10))
+    tk.Label(stat_frame, text="Frames:", bg=BG, fg=MUTED).pack(side="left")
+    tk.Label(stat_frame, textvariable=frames_var, bg=BG, fg=FG, width=5, anchor="w").pack(side="left", padx=(4, 10))
+    tk.Label(stat_frame, text="Skipped:", bg=BG, fg=MUTED).pack(side="left")
+    tk.Label(stat_frame, textvariable=skipped_var, bg=BG, fg=FG, width=4, anchor="w").pack(side="left", padx=(4, 0))
+
+    msg_lbl = tk.Label(frame, textvariable=msg_var, bg=BG, fg=MUTED, anchor="w", wraplength=420, justify="left")
+    msg_lbl.grid(row=8, column=0, columnspan=3, sticky="w", padx=10, pady=(4, 6))
+
+    post_frame = tk.Frame(frame, bg=BG)
+    post_frame.grid(row=9, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 0))
+    open_btn = tk.Button(post_frame, text="Open Output Folder", command=_open_folder, bg=ENTRY_BG, fg=FG, relief="flat", padx=10, pady=3, state="disabled")
+    open_btn.pack(side="left", padx=(0, 6))
+    verify_btn = tk.Button(post_frame, text="Verify Manifest", command=_verify, bg=ENTRY_BG, fg=FG, relief="flat", padx=10, pady=3, state="disabled")
+    verify_btn.pack(side="left")
+
+    def _drain_queue() -> None:
+        while True:
+            try:
+                kind, payload = event_q.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "progress":
+                status_var.set(str(payload.get("status", "")).capitalize())
+                frames_var.set(str(payload.get("captured_count", 0)))
+                skipped_var.set(str(payload.get("skipped_duplicates", 0)))
+                msg_var.set(str(payload.get("message", "")))
+            elif kind == "done":
+                state["running"] = False
+                _set_inputs_enabled(True)
+                pause_btn.configure(text="Pause")
+                if payload.get("aborted_early"):
+                    status_var.set("Aborted")
+                    msg_var.set("Capture aborted before start.")
+                else:
+                    state["session_dir"] = payload.get("session_dir")
+                    m = payload.get("manifest") or {}
+                    state["manifest_json"] = m.get("manifest_json")
+                    status_var.set("Complete")
+                    frames_var.set(str(payload.get("captured_count", 0)))
+                    skipped_var.set(str(payload.get("skipped_duplicates", 0)))
+                    pdf_cnt = payload.get("page_count", 0)
+                    m_info = Path(m["manifest_json"]).name if m.get("manifest_json") else "none"
+                    msg_var.set(
+                        f"Done ({payload.get('reason')}) | Frames: {payload.get('captured_count')} | "
+                        f"PDFs: {pdf_cnt} | Manifest: {m_info}"
+                    )
+                    if state["session_dir"]:
+                        open_btn.configure(state="normal")
+                    if state["manifest_json"]:
+                        verify_btn.configure(state="normal")
+            elif kind == "error":
+                state["running"] = False
+                _set_inputs_enabled(True)
+                pause_btn.configure(text="Pause")
+                status_var.set("Error")
+                err = payload.get("error", "Unknown error")
+                msg_var.set(err)
+                messagebox.showerror("Capture Error", err, parent=root)
+
+        root.after(100, _drain_queue)
+
+    root.after(100, _drain_queue)
+    root.mainloop()

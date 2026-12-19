@@ -11,6 +11,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Automated Messenger thread capture (Phase 1 CLI)."
     )
+    parser.add_argument("--gui", action="store_true", help="Launch always-on-top tkinter GUI.")
     parser.add_argument("--name", help="Base filename for captured PNGs.")
     parser.add_argument("--out", help=f"Output directory (default hint: {config.DEFAULT_OUTPUT_ROOT}).")
     parser.add_argument("--flat", action="store_true", help="Save PNGs directly inside --out.")
@@ -31,7 +32,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None and len(sys.argv) == 1:
+        from .gui import launch_gui
+
+        launch_gui()
+        return 0
+
     args = _parse_args(argv)
+    if args.gui:
+        from .gui import launch_gui
+
+        launch_gui()
+        return 0
 
     raw_name = args.name if args.name is not None else input("Base name for captures: ").strip()
     try:

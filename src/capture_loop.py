@@ -1,5 +1,6 @@
 from datetime import datetime
 from pathlib import Path
+import threading
 import time
 from typing import Callable
 
@@ -11,6 +12,7 @@ from . import config, dedup, win_env
 CaptureFn = Callable[[tuple[int, int, int, int]], Image.Image]
 ScrollFn = Callable[[int, int, int, int], bool]
 AbortFn = Callable[[], bool]
+ProgressFn = Callable[[dict], None]
 
 
 def _default_capture(sct: mss.mss, rect: tuple[int, int, int, int]) -> Image.Image:
@@ -41,26 +43,35 @@ def _choose_scroll_anchor(
     return ((left + right) // 2, (top + bottom) // 2)
 
 
-def _wait_for_focus(
+def _wait_for_ready(
     target_hwnd: int,
     foreground_fn: Callable[[], tuple[int, str]],
     is_minimized_fn: Callable[[int], bool],
-    abort_fn: AbortFn,
+    should_stop_fn: AbortFn,
+    pause_event: threading.Event | None,
     sleep_fn: Callable[[float], None],
+    emit_fn: Callable[[str, str], None],
 ) -> bool:
-    paused = False
+    paused_reason: str | None = None
     while True:
-        if abort_fn():
+        if should_stop_fn():
             return False
+        if pause_event is not None and pause_event.is_set():
+            if paused_reason != "manual":
+                emit_fn("paused", "Paused by user. Click Resume to continue.")
+                paused_reason = "manual"
+            sleep_fn(0.2)
+            continue
         fg_hwnd, _ = foreground_fn()
-        if fg_hwnd == target_hwnd and not is_minimized_fn(target_hwnd):
-            if paused:
-                print("Focus restored. Resuming capture.")
-            return True
-        if not paused:
-            print("Target window lost focus or is minimized. Pausing (ESC/F9 to abort)...")
-            paused = True
-        sleep_fn(0.2)
+        if fg_hwnd != target_hwnd or is_minimized_fn(target_hwnd):
+            if paused_reason != "focus":
+                emit_fn("paused", "Target window lost focus or is minimized. Pausing (ESC/F9 to abort)...")
+                paused_reason = "focus"
+            sleep_fn(0.2)
+            continue
+        if paused_reason is not None:
+            emit_fn("running", "Resuming capture.")
+        return True
 
 
 def run_capture(
@@ -86,6 +97,9 @@ def run_capture(
     cursor_pos_fn: Callable[[], tuple[int, int]] | None = None,
     monitor_bounds_fn: Callable[[], tuple[int, int, int, int] | dict[str, int]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    stop_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,
+    on_progress: ProgressFn | None = None,
 ) -> dict:
     clean_name = win_env.sanitize_base_name(base_name)
     out_path = Path(out_dir).expanduser().resolve()
@@ -142,11 +156,26 @@ def run_capture(
         identical_streak = 0
         reason = "MAX_FRAMES_REACHED"
 
+        def _should_stop() -> bool:
+            return bool(abort_fn() or (stop_event is not None and stop_event.is_set()))
+
+        def _emit(status: str, message: str) -> None:
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "status": status,
+                        "captured_count": len(frame_files),
+                        "skipped_duplicates": skipped_duplicates,
+                        "message": message,
+                    }
+                )
+
         def _save_frame(img: Image.Image) -> str:
             idx = len(frame_files) + 1
             path = raw_dir / f"{clean_name}_{idx:03d}.png"
             img.save(path, format="PNG")
             frame_files.append(str(path))
+            _emit("running", f"Captured frame {idx}.")
             return str(path)
 
         # Save Frame 1 BEFORE first scroll
@@ -155,11 +184,19 @@ def run_capture(
         _save_frame(first_img)
 
         while len(frame_files) < max_frames:
-            if abort_fn():
+            if _should_stop():
                 reason = "ABORTED_BY_USER"
                 break
 
-            if not _wait_for_focus(target_hwnd, foreground_fn, is_minimized_fn, abort_fn, sleep_fn):
+            if not _wait_for_ready(
+                target_hwnd,
+                foreground_fn,
+                is_minimized_fn,
+                _should_stop,
+                pause_event,
+                sleep_fn,
+                _emit,
+            ):
                 reason = "ABORTED_BY_USER"
                 break
 
@@ -168,7 +205,7 @@ def run_capture(
                 continue
 
             sleep_fn(settle_sec)
-            if abort_fn():
+            if _should_stop():
                 reason = "ABORTED_BY_USER"
                 break
 
@@ -185,10 +222,18 @@ def run_capture(
             accepted = False
             aborted = False
             for attempt_idx, backoff in enumerate(retry_backoffs):
-                if abort_fn():
+                if _should_stop():
                     aborted = True
                     break
-                if not _wait_for_focus(target_hwnd, foreground_fn, is_minimized_fn, abort_fn, sleep_fn):
+                if not _wait_for_ready(
+                    target_hwnd,
+                    foreground_fn,
+                    is_minimized_fn,
+                    _should_stop,
+                    pause_event,
+                    sleep_fn,
+                    _emit,
+                ):
                     aborted = True
                     break
                 if attempt_idx >= 1:
@@ -196,7 +241,7 @@ def run_capture(
                     sleep_fn(0.25)
                     scroll_fn(target_hwnd, scroll_anchor[0], scroll_anchor[1], 2)
                 sleep_fn(backoff)
-                if abort_fn():
+                if _should_stop():
                     aborted = True
                     break
                 retry_img = capture_fn(rect)
@@ -215,10 +260,12 @@ def run_capture(
             if not accepted:
                 skipped_duplicates += 1
                 identical_streak += 1
+                _emit("running", f"Duplicate frame skipped ({identical_streak}/{max_identical_before_stop}).")
                 if identical_streak >= max_identical_before_stop:
                     reason = "TOP_REACHED"
                     break
 
+        _emit("done", f"Capture complete ({reason}).")
         return {
             "session_dir": str(session_dir),
             "raw_dir": str(raw_dir),
